@@ -38,6 +38,7 @@ import {
   GitFork,
   Clock,
   FileText,
+  FileSpreadsheet,
   Download,
   Link2,
   ArrowUpDown
@@ -784,6 +785,92 @@ export const ChartOfAccounts: React.FC<ChartOfAccountsProps> = ({
   const handleOpenPdfExport = () => {
     applyDatePreset('all');
     setShowPdfModal(true);
+  };
+
+  const handleExportCsv = () => {
+    if (!selectedAccountForPopup) return;
+    const acc = selectedAccountForPopup;
+    const accId = acc.id;
+    const tolerance = getStoredSettlementTolerance();
+
+    const escapeCsv = (val: string | number | undefined | null) => {
+      const str = val === undefined || val === null ? '' : String(val);
+      return `"${str.replace(/"/g, '""')}"`;
+    };
+
+    const headers = [
+      'Date',
+      'Time',
+      'Description',
+      'Category',
+      'Type',
+      'Debit (INR)',
+      'Credit (INR)',
+      'Balance (INR)',
+      'Status'
+    ];
+    if (acc.enableMapping) {
+      headers.push('Settlement Status', 'Settled (INR)', 'Remaining Diff (INR)');
+    }
+
+    const rows = filteredPopupTxns.map((t) => {
+      const isDebit =
+        (t.type === 'EXPENSE' && t.fromAccountId === accId) ||
+        (t.type === 'TRANSFER' && t.fromAccountId === accId);
+      const isCredit =
+        (t.type === 'INCOME' && t.toAccountId === accId) ||
+        (t.type === 'TRANSFER' && t.toAccountId === accId);
+      const isTransfer = t.type === 'TRANSFER';
+      const amt = Number(t.amount) || 0;
+
+      const isActualCredit = isCredit || (isDebit && amt < 0);
+      const isActualDebit = isDebit && amt >= 0;
+      const displayAmt = Math.abs(amt);
+
+      const fromAcc = accounts.find((a) => a.id === t.fromAccountId)?.name || 'Source';
+      const toAcc = accounts.find((a) => a.id === t.toAccountId)?.name || 'Dest';
+      const descText = isTransfer
+        ? `${fromAcc} -> ${toAcc}${t.description ? ` (${t.description})` : ''}`
+        : t.description || 'Transaction';
+
+      const runningBal = popupRunningBalancesMap.get(t.id);
+
+      const baseRow: (string | number)[] = [
+        escapeCsv(t.date || ''),
+        escapeCsv(t.time || ''),
+        escapeCsv(descText),
+        escapeCsv(t.category || (isTransfer ? 'Transfer' : '')),
+        escapeCsv(t.type),
+        isActualDebit ? displayAmt : '',
+        isActualCredit ? displayAmt : '',
+        runningBal !== undefined ? runningBal : '',
+        t.disabled ? 'Disabled' : 'Active'
+      ];
+
+      if (acc.enableMapping) {
+        const s = getSettlementStatus(t, transactions || [], tolerance);
+        baseRow.push(
+          s.isSettled ? 'Settled' : 'Unsettled',
+          s.totalSettled,
+          s.remainingDifference
+        );
+      }
+
+      return baseRow.join(',');
+    });
+
+    const csvContent = '\uFEFF' + [headers.join(','), ...rows].join('\n');
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    const sanitizedName = acc.name.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const todayStr = getTodayLocalDateString();
+    link.href = url;
+    link.download = `${sanitizedName}_Passbook_${todayStr}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
   };
 
   /**
@@ -2706,6 +2793,17 @@ export const ChartOfAccounts: React.FC<ChartOfAccountsProps> = ({
               >
                 <FileText size={15} />
                 <span className="hidden sm:inline">Export as PDF</span>
+              </button>
+
+              {/* Export as CSV button (icon-only) */}
+              <button
+                type="button"
+                onClick={handleExportCsv}
+                className="p-2 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-300 hover:text-emerald-200 transition active:scale-95 shadow-sm cursor-pointer"
+                title="Export Statement as CSV"
+                aria-label="Export Statement as CSV"
+              >
+                <FileSpreadsheet size={15} />
               </button>
 
               {/* Edit Account */}
