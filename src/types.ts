@@ -367,4 +367,14 @@ export interface CloudSyncStatus {
   logs: SyncLogEntry[];
 }
 
+export interface DriveBackupSettings {
+  connected: boolean;
+  folderId?: string | null;
+  fileId?: string | null;
+  lastBackupDate?: string | null; // YYYY-MM-DD (local date)
+  lastBackupAt?: number | null;   // epoch ms
+  lastBackupIso?: string | null;  // ISO 8601 backedUpAt timestamp
+  connectedEmail?: string | null;
+  updatedAt?: number;
+}
 

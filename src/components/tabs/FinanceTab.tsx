@@ -290,8 +290,8 @@ export const FinanceTab: React.FC<FinanceTabProps> = ({
     <div className="space-y-3 pb-20 md:pb-8">
       {/* Sub-tab Switcher: Chart of Accounts FIRST, then Transactions */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-0.5">
-        <div className="w-full sm:w-auto overflow-x-auto no-scrollbar py-0.5">
-          <div className="inline-flex p-1 bg-[#121820] rounded-2xl border border-slate-800 shrink-0">
+        <div className="w-full max-w-full sm:w-auto overflow-x-auto no-scrollbar py-0.5">
+          <div className="flex flex-nowrap items-center w-max p-1 bg-[#121820] rounded-2xl border border-slate-800">
             <button
               id="finance-subtab-coa-btn"
               onClick={() => setSubTab('coa')}

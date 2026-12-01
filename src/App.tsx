@@ -49,8 +49,23 @@ import {
   getCloudSyncStatus,
   setSyncGuestMode,
   autoSyncUserWorkspace,
-  parseFiniteNumber
+  parseFiniteNumber,
+  subscribeToDriveBackupSettings,
+  saveDriveBackupSettings
 } from './services/firebase';
+import {
+  DEFAULT_DRIVE_BACKUP_SETTINGS,
+  DriveAuthError,
+  authorizeGoogleDrive,
+  downloadChuvadiBackupJson,
+  formatDriveBackupStatusTimestamp,
+  getInMemoryDriveToken,
+  isDailyDriveBackupDue,
+  revokeGoogleDriveAccess,
+  runGoogleDriveBackup,
+  tryGetSilentDriveToken,
+  type ChuvadiBackupInput
+} from './services/googleDriveBackup';
 import type { User } from 'firebase/auth';
 
 import { Header } from './components/Header';
@@ -142,7 +157,8 @@ import type {
   BodyProfileLog,
   TabVisibilityMap,
   RecurringTransaction,
-  CloudSyncStatus
+  CloudSyncStatus,
+  DriveBackupSettings
 } from './types';
 import { useBodyScrollLock } from './hooks/useBodyScrollLock';
 import { triggerBackNavigation } from './utils/backNavigation';
@@ -288,6 +304,14 @@ export function App() {
   const [isSettingsModalOpen, setIsSettingsModalOpen] = useState(false);
   const [settingsInitialPage, setSettingsInitialPage] = useState<'main' | 'cloud-sync'>('main');
   const [syncStatus, setSyncStatus] = useState<CloudSyncStatus>(() => getCloudSyncStatus());
+  const [driveBackupSettings, setDriveBackupSettings] = useState<DriveBackupSettings>(() => ({
+    ...DEFAULT_DRIVE_BACKUP_SETTINGS
+  }));
+  const [isDriveBackingUp, setIsDriveBackingUp] = useState(false);
+  const [isDriveConnecting, setIsDriveConnecting] = useState(false);
+  const [driveNeedsReauth, setDriveNeedsReauth] = useState(false);
+  const [driveBackupError, setDriveBackupError] = useState<string | null>(null);
+  const [driveBackupSuccess, setDriveBackupSuccess] = useState<string | null>(null);
   const [isNotificationSettingsOpen, setIsNotificationSettingsOpen] = useState(false);
   const [isNotificationsListOpen, setIsNotificationsListOpen] = useState(false);
   const [isExitModalOpen, setIsExitModalOpen] = useState(false);
@@ -628,6 +652,7 @@ export function App() {
     const unsubMenstrualLogs = subscribeToMenstrualLogs(user, setMenstrualLogs);
     const unsubMenstrualPeriods = subscribeToMenstrualPeriods(user, setMenstrualPeriods);
     const unsubMenstrualSettings = subscribeToMenstrualSettings(user, setMenstrualSettings);
+    const unsubDriveBackup = subscribeToDriveBackupSettings(user, setDriveBackupSettings);
 
     // Automatically reconcile local device cache & pending writes with Cloud Firestore
     (async () => {
@@ -671,6 +696,7 @@ export function App() {
       unsubMenstrualLogs();
       unsubMenstrualPeriods();
       unsubMenstrualSettings();
+      unsubDriveBackup();
     };
   }, [user]);
 
@@ -721,6 +747,230 @@ export function App() {
   const totalNetWorth = useMemo(() => {
     return computedAccounts.reduce((sum, acc) => sum + (acc.balance || 0), 0);
   }, [computedAccounts]);
+
+  // Latest Drive backup snapshot builder (uses computedAccounts balances and all active collections)
+  const buildBackupInputSnapshotRef = React.useRef<() => ChuvadiBackupInput>(() => ({
+    userEmail: null,
+    accounts: [],
+    transactions: [],
+    recurringTransactions: [],
+    vehicles: [],
+    vehicleLogs: [],
+    todos: [],
+    entities: [],
+    exerciseLogs: [],
+    bodyProfileLogs: [],
+    calendarEvents: [],
+    menstrualLogs: [],
+    menstrualPeriods: [],
+    menstrualSettings
+  }));
+  buildBackupInputSnapshotRef.current = () => ({
+    userEmail: user?.email || null,
+    accounts: computedAccounts,
+    transactions,
+    recurringTransactions,
+    vehicles,
+    vehicleLogs,
+    todos,
+    entities,
+    exerciseLogs,
+    bodyProfileLogs,
+    calendarEvents,
+    menstrualLogs,
+    menstrualPeriods,
+    menstrualSettings
+  });
+
+  const driveBackupSettingsRef = React.useRef(driveBackupSettings);
+  driveBackupSettingsRef.current = driveBackupSettings;
+  const isDriveBackupInFlightRef = React.useRef(false);
+  const autoDriveAttemptedKeyRef = React.useRef<string>('');
+
+  const handleConnectDrive = async () => {
+    if (!user || isDriveConnecting) return;
+    setIsDriveConnecting(true);
+    setDriveBackupError(null);
+    setDriveBackupSuccess(null);
+
+    try {
+      const { accessToken, connectedEmail } = await authorizeGoogleDrive(user.email);
+      setDriveNeedsReauth(false);
+
+      const baseSettings: DriveBackupSettings = {
+        ...driveBackupSettingsRef.current,
+        connected: true,
+        connectedEmail: connectedEmail || user.email || null,
+        updatedAt: Date.now()
+      };
+      setDriveBackupSettings(baseSettings);
+      await saveDriveBackupSettings(baseSettings, user);
+
+      // Immediately save an initial backup snapshot upon connecting
+      setIsDriveBackingUp(true);
+      isDriveBackupInFlightRef.current = true;
+      try {
+        const updatedSettings = await runGoogleDriveBackup({
+          accessToken,
+          input: buildBackupInputSnapshotRef.current(),
+          currentSettings: baseSettings
+        });
+        setDriveBackupSettings(updatedSettings);
+        await saveDriveBackupSettings(updatedSettings, user);
+        setDriveBackupSuccess('Google Drive connected & backup saved.');
+      } finally {
+        setIsDriveBackingUp(false);
+        isDriveBackupInFlightRef.current = false;
+      }
+    } catch (err: any) {
+      setDriveBackupError(err?.message || 'Failed to connect Google Drive.');
+    } finally {
+      setIsDriveConnecting(false);
+    }
+  };
+
+  const handleDisconnectDrive = async () => {
+    if (!user) return;
+    setDriveBackupError(null);
+    setDriveBackupSuccess(null);
+    setDriveNeedsReauth(false);
+    await revokeGoogleDriveAccess();
+    const updated: DriveBackupSettings = {
+      ...driveBackupSettingsRef.current,
+      connected: false,
+      updatedAt: Date.now()
+    };
+    setDriveBackupSettings(updated);
+    await saveDriveBackupSettings(updated, user);
+  };
+
+  const handleManualDriveBackup = async () => {
+    if (!user || isDriveBackupInFlightRef.current) return;
+    setDriveBackupError(null);
+    setDriveBackupSuccess(null);
+    setIsDriveBackingUp(true);
+    isDriveBackupInFlightRef.current = true;
+
+    try {
+      let token = getInMemoryDriveToken(user.email);
+      let resolvedEmail = driveBackupSettingsRef.current.connectedEmail || user.email || null;
+      if (!token) {
+        const authRes = await authorizeGoogleDrive(user.email);
+        token = authRes.accessToken;
+        resolvedEmail = authRes.connectedEmail || resolvedEmail;
+      }
+
+      const executeBackup = async (bearerToken: string) => {
+        const current = {
+          ...driveBackupSettingsRef.current,
+          connected: true,
+          connectedEmail: resolvedEmail
+        };
+        return runGoogleDriveBackup({
+          accessToken: bearerToken,
+          input: buildBackupInputSnapshotRef.current(),
+          currentSettings: current
+        });
+      };
+
+      let updatedSettings: DriveBackupSettings;
+      try {
+        updatedSettings = await executeBackup(token);
+      } catch (err) {
+        if (err instanceof DriveAuthError) {
+          const authRes = await authorizeGoogleDrive(user.email);
+          resolvedEmail = authRes.connectedEmail || resolvedEmail;
+          updatedSettings = await executeBackup(authRes.accessToken);
+        } else {
+          throw err;
+        }
+      }
+
+      setDriveNeedsReauth(false);
+      setDriveBackupSettings(updatedSettings);
+      await saveDriveBackupSettings(updatedSettings, user);
+      setDriveBackupSuccess(`Saved to Google Drive (${formatDriveBackupStatusTimestamp(updatedSettings)}).`);
+    } catch (err: any) {
+      setDriveBackupError(err?.message || 'Google Drive backup failed.');
+    } finally {
+      setIsDriveBackingUp(false);
+      isDriveBackupInFlightRef.current = false;
+    }
+  };
+
+  const handleDownloadBackupJson = () => {
+    try {
+      downloadChuvadiBackupJson(buildBackupInputSnapshotRef.current());
+    } catch (err) {
+      console.error('Error generating local JSON backup:', err);
+    }
+  };
+
+  // Automatic Daily Google Drive Backup on App Load (runs silently after initial Firestore sync completes)
+  const isInitialSyncCompleteForDrive = useMemo(() => {
+    if (!user || !isOnline) return false;
+    if (syncStatus.phase !== 'synced') return false;
+    if (!syncStatus.lastReconciledAt) return false;
+    const accStat = syncStatus.collections.accounts;
+    const txnStat = syncStatus.collections.transactions;
+    return Boolean(accStat?.lastSyncedAt && txnStat?.lastSyncedAt);
+  }, [user, isOnline, syncStatus]);
+
+  useEffect(() => {
+    if (!user || !isInitialSyncCompleteForDrive) return;
+    if (!driveBackupSettings.connected) return;
+    if (isDriveBackupInFlightRef.current) return;
+
+    const todayStr = getTodayLocalDateString();
+    if (!isDailyDriveBackupDue(driveBackupSettings, todayStr)) return;
+
+    const attemptKey = `${user.uid}_${todayStr}`;
+    if (autoDriveAttemptedKeyRef.current === attemptKey) return;
+    autoDriveAttemptedKeyRef.current = attemptKey;
+
+    let cancelled = false;
+    (async () => {
+      const token = await tryGetSilentDriveToken(user.email);
+      if (cancelled) return;
+      if (!token) {
+        setDriveNeedsReauth(true);
+        return;
+      }
+
+      isDriveBackupInFlightRef.current = true;
+      setIsDriveBackingUp(true);
+      try {
+        const updatedSettings = await runGoogleDriveBackup({
+          accessToken: token,
+          input: buildBackupInputSnapshotRef.current(),
+          currentSettings: driveBackupSettingsRef.current
+        });
+        if (!cancelled) {
+          setDriveNeedsReauth(false);
+          setDriveBackupError(null);
+          setDriveBackupSettings(updatedSettings);
+          await saveDriveBackupSettings(updatedSettings, user);
+        }
+      } catch (err: any) {
+        if (!cancelled) {
+          if (err instanceof DriveAuthError) {
+            setDriveNeedsReauth(true);
+          } else {
+            console.warn('Silent daily Google Drive backup failed:', err);
+          }
+        }
+      } finally {
+        isDriveBackupInFlightRef.current = false;
+        if (!cancelled) {
+          setIsDriveBackingUp(false);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [user, isInitialSyncCompleteForDrive, driveBackupSettings]);
 
   // Compute Current Month Inflow & Outflow (active transactions only)
   const { monthlyIncome, monthlyExpense } = useMemo(() => {
@@ -1631,6 +1881,11 @@ export function App() {
       setCalendarEvents([]);
       setMenstrualLogs([]);
       setMenstrualPeriods([]);
+      setDriveBackupSettings({ ...DEFAULT_DRIVE_BACKUP_SETTINGS });
+      setDriveNeedsReauth(false);
+      setDriveBackupError(null);
+      setDriveBackupSuccess(null);
+      autoDriveAttemptedKeyRef.current = '';
       clearGmailSession();
     } catch (err) {
       console.error('Logout error:', err);
@@ -1654,6 +1909,11 @@ export function App() {
     setCalendarEvents([]);
     setMenstrualLogs([]);
     setMenstrualPeriods([]);
+    setDriveBackupSettings({ ...DEFAULT_DRIVE_BACKUP_SETTINGS });
+    setDriveNeedsReauth(false);
+    setDriveBackupError(null);
+    setDriveBackupSuccess(null);
+    autoDriveAttemptedKeyRef.current = '';
   };
 
   // Continue to Guest Mode from Login Screen
@@ -1748,6 +2008,11 @@ export function App() {
           setIsSettingsModalOpen(true);
         }}
         syncStatus={syncStatus}
+        driveBackupTooltip={
+          driveBackupSettings.connected
+            ? `Drive Backup: ${formatDriveBackupStatusTimestamp(driveBackupSettings)}`
+            : undefined
+        }
         onOpenNotificationSettings={() => setIsNotificationSettingsOpen(true)}
         onOpenNotifications={() => setIsNotificationsListOpen(true)}
         notificationsEnabled={notificationSettings.enabled}
@@ -2202,6 +2467,17 @@ export function App() {
         tabVisibility={tabVisibility}
         onToggleTabVisibility={handleToggleTabVisibility}
         onOpenNotificationSettings={() => setIsNotificationSettingsOpen(true)}
+        isOnline={isOnline}
+        driveBackupSettings={driveBackupSettings}
+        isDriveBackingUp={isDriveBackingUp}
+        isDriveConnecting={isDriveConnecting}
+        driveNeedsReauth={driveNeedsReauth}
+        driveBackupError={driveBackupError}
+        driveBackupSuccess={driveBackupSuccess}
+        onConnectDrive={handleConnectDrive}
+        onDisconnectDrive={handleDisconnectDrive}
+        onBackupDriveNow={handleManualDriveBackup}
+        onDownloadBackupJson={handleDownloadBackupJson}
       />
 
       {/* 10. Dedicated Notification Settings Modal */}

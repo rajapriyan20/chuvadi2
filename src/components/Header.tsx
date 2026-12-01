@@ -40,6 +40,7 @@ interface HeaderProps {
   onExitGuestMode?: () => void;
   onToggleSideMenu: () => void;
   unreadNotificationsCount?: number;
+  driveBackupTooltip?: string;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -65,7 +66,8 @@ export const Header: React.FC<HeaderProps> = ({
   onLogout,
   onExitGuestMode,
   onToggleSideMenu,
-  unreadNotificationsCount = 0
+  unreadNotificationsCount = 0,
+  driveBackupTooltip
 }) => {
   const [isSigningOut, setIsSigningOut] = useState(false);
   const [isSigningIn, setIsSigningIn] = useState(false);
@@ -191,12 +193,14 @@ export const Header: React.FC<HeaderProps> = ({
                   : 'Offline: Using cached data. Changes will auto-sync when back online.';
               }
 
+              const fullTooltip = driveBackupTooltip ? `${tooltip} • ${driveBackupTooltip}` : tooltip;
+
               return (
                 <button
                   type="button"
                   onClick={() => onOpenSyncSettings?.()}
                   className={`flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border transition cursor-pointer active:scale-95 ${pillClass}`}
-                  title={tooltip}
+                  title={fullTooltip}
                 >
                   {phase === 'syncing' || phase === 'connecting' ? (
                     <RefreshCw size={10} className="animate-spin text-sky-400 shrink-0" />

@@ -29,7 +29,14 @@ import { InstallAppModal } from './InstallAppModal';
 import { useTheme } from '../../context/ThemeContext';
 import appletConfig from '../../../firebase-applet-config.json';
 import { getStoredSettlementTolerance, saveStoredSettlementTolerance } from '../../utils/settlement';
-import type { ActiveTab, TabVisibilityMap, CloudSyncStatus, CollectionSyncStat } from '../../types';
+import { DriveBackupCard } from '../common/DriveBackupCard';
+import type {
+  ActiveTab,
+  TabVisibilityMap,
+  CloudSyncStatus,
+  CollectionSyncStat,
+  DriveBackupSettings
+} from '../../types';
 
 interface SettingsModalProps {
   isOpen: boolean;
@@ -46,6 +53,17 @@ interface SettingsModalProps {
   tabVisibility?: TabVisibilityMap;
   onToggleTabVisibility?: (tabId: ActiveTab) => void;
   onOpenNotificationSettings?: () => void;
+  isOnline?: boolean;
+  driveBackupSettings?: DriveBackupSettings;
+  isDriveBackingUp?: boolean;
+  isDriveConnecting?: boolean;
+  driveNeedsReauth?: boolean;
+  driveBackupError?: string | null;
+  driveBackupSuccess?: string | null;
+  onConnectDrive?: () => Promise<void>;
+  onDisconnectDrive?: () => Promise<void>;
+  onBackupDriveNow?: () => Promise<void>;
+  onDownloadBackupJson?: () => void;
 }
 
 const ALL_TABS_CONFIG: Array<{ id: ActiveTab; label: string; desc: string }> = [
@@ -83,7 +101,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     ai: true,
   },
   onToggleTabVisibility = () => {},
-  onOpenNotificationSettings
+  onOpenNotificationSettings,
+  isOnline = true,
+  driveBackupSettings,
+  isDriveBackingUp = false,
+  isDriveConnecting = false,
+  driveNeedsReauth = false,
+  driveBackupError = null,
+  driveBackupSuccess = null,
+  onConnectDrive,
+  onDisconnectDrive,
+  onBackupDriveNow,
+  onDownloadBackupJson
 }) => {
   const { theme, setTheme, themes, currentThemeConfig } = useTheme();
   const [activePage, setActivePage] = useState<'main' | 'cloud-sync'>(initialPage);
@@ -259,6 +288,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <span className="text-emerald-300 font-semibold">Automatic (Live & Auto-Retry)</span>
                 </div>
               </div>
+
+              {/* Google Drive Daily Backup Controls */}
+              {driveBackupSettings && onConnectDrive && onDisconnectDrive && onBackupDriveNow && onDownloadBackupJson && (
+                <DriveBackupCard
+                  settings={driveBackupSettings}
+                  isSignedIn={Boolean(user)}
+                  isGuestMode={isGuestMode}
+                  isOnline={isOnline}
+                  isBackingUp={isDriveBackingUp}
+                  isConnecting={isDriveConnecting}
+                  needsReauth={driveNeedsReauth}
+                  error={driveBackupError}
+                  successMessage={driveBackupSuccess}
+                  onConnect={onConnectDrive}
+                  onDisconnect={onDisconnectDrive}
+                  onBackupNow={onBackupDriveNow}
+                  onDownloadJson={onDownloadBackupJson}
+                />
+              )}
 
               {/* Error Diagnostics Alert (if any error occurred) */}
               {syncStatus?.lastError && (
@@ -818,6 +866,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <ChevronRight size={15} />
                 </button>
               </div>
+            )}
+
+            {/* Google Drive Daily JSON Backup Section */}
+            {driveBackupSettings && onConnectDrive && onDisconnectDrive && onBackupDriveNow && onDownloadBackupJson && (
+              <DriveBackupCard
+                settings={driveBackupSettings}
+                isSignedIn={Boolean(user)}
+                isGuestMode={isGuestMode}
+                isOnline={isOnline}
+                isBackingUp={isDriveBackingUp}
+                isConnecting={isDriveConnecting}
+                needsReauth={driveNeedsReauth}
+                error={driveBackupError}
+                successMessage={driveBackupSuccess}
+                onConnect={onConnectDrive}
+                onDisconnect={onDisconnectDrive}
+                onBackupNow={onBackupDriveNow}
+                onDownloadJson={onDownloadBackupJson}
+              />
             )}
 
             {/* Gemini AI Status */}

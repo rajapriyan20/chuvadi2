@@ -56,8 +56,18 @@ import type {
   CloudSyncPhase,
   SyncedCollectionKey,
   CollectionSyncStat,
-  SyncLogEntry
+  SyncLogEntry,
+  DriveBackupSettings
 } from '../types';
+import {
+  DRIVE_BACKUP_SCOPE,
+  DEFAULT_DRIVE_BACKUP_SETTINGS,
+  clearInMemoryDriveToken,
+  getStoredDriveBackupSettings,
+  hasAnyStoredDriveConnection,
+  saveStoredDriveBackupSettings,
+  setInMemoryDriveToken
+} from './googleDriveBackup';
 import {
   DEMO_ACCOUNTS,
   DEMO_TRANSACTIONS,
@@ -974,7 +984,18 @@ export async function autoSyncUserWorkspace(user?: User | null): Promise<void> {
 
 export async function loginWithGoogle(): Promise<User | null> {
   try {
-    const result = await signInWithPopup(auth, googleProvider);
+    const provider = new GoogleAuthProvider();
+    const shouldIncludeDriveScope = hasAnyStoredDriveConnection();
+    if (shouldIncludeDriveScope) {
+      provider.addScope(DRIVE_BACKUP_SCOPE);
+    }
+    const result = await signInWithPopup(auth, provider);
+    if (shouldIncludeDriveScope && result.user) {
+      const credential = GoogleAuthProvider.credentialFromResult(result);
+      if (credential?.accessToken) {
+        setInMemoryDriveToken(credential.accessToken, result.user.email, 3500);
+      }
+    }
     return result.user;
   } catch (err: any) {
     if (
@@ -995,6 +1016,7 @@ export async function loginAnonymously(): Promise<User> {
 
 export async function logoutUser(): Promise<void> {
   activeFirestoreListeners.clear();
+  clearInMemoryDriveToken();
   await fbSignOut(auth);
   syncStatusState = {
     ...syncStatusState,
@@ -1013,6 +1035,7 @@ export function subscribeAuth(callback: (user: User | null) => void) {
   return onAuthStateChanged(auth, (currentUser) => {
     if (!currentUser) {
       activeFirestoreListeners.clear();
+      clearInMemoryDriveToken();
     }
     recomputeAndNotifySyncStatus();
     callback(currentUser);
@@ -2209,6 +2232,75 @@ export function subscribeToMenstrualSettings(user: User | null, onUpdate: (setti
     unsub();
     recomputeAndNotifySyncStatus();
   };
+}
+
+export async function saveDriveBackupSettings(
+  settings: DriveBackupSettings,
+  user?: User | null
+): Promise<void> {
+  const uid = resolveUserUid(user);
+  const sanitized = stripUndefinedDeep({
+    ...DEFAULT_DRIVE_BACKUP_SETTINGS,
+    ...settings,
+    connected: Boolean(settings.connected),
+    updatedAt: settings.updatedAt || Date.now()
+  });
+
+  if (uid) {
+    saveStoredDriveBackupSettings(sanitized, uid);
+  }
+
+  if (!uid) return;
+
+  try {
+    await setDoc(doc(db, 'users', uid, 'settings', 'drive_backup'), sanitized, { merge: true });
+    clearPendingUpsert(uid, 'settings', 'drive_backup');
+  } catch (err) {
+    queuePendingUpsert(uid, 'settings', 'drive_backup', sanitized);
+    reportFirestoreError(err, OperationType.WRITE, `users/${uid}/settings/drive_backup`, 'settings');
+  }
+}
+
+export function subscribeToDriveBackupSettings(
+  user: User | null,
+  onUpdate: (settings: DriveBackupSettings) => void
+): () => void {
+  const uid = resolveUserUid(user);
+  if (!uid) {
+    onUpdate({ ...DEFAULT_DRIVE_BACKUP_SETTINGS });
+    return () => {};
+  }
+
+  const initialLocal = getStoredDriveBackupSettings(uid);
+  onUpdate(initialLocal);
+
+  const docRef = doc(db, 'users', uid, 'settings', 'drive_backup');
+  const unsub = onSnapshot(
+    docRef,
+    { includeMetadataChanges: true },
+    (snapshot) => {
+      if (!snapshot.exists()) return;
+      const remoteData = {
+        ...DEFAULT_DRIVE_BACKUP_SETTINGS,
+        ...(snapshot.data() as DriveBackupSettings)
+      };
+      const localLatest = getStoredDriveBackupSettings(uid);
+      const localTs = Number(localLatest.updatedAt || 0);
+      const remoteTs = Number(remoteData.updatedAt || 0);
+
+      if (localTs > remoteTs) {
+        onUpdate(localLatest);
+      } else {
+        saveStoredDriveBackupSettings(remoteData, uid);
+        onUpdate(remoteData);
+      }
+    },
+    (err) => {
+      console.warn('Unable to subscribe to drive_backup settings:', err);
+    }
+  );
+
+  return unsub;
 }
 
 export function subscribeToRecurringTransactions(user: User | null, onUpdate: (items: RecurringTransaction[]) => void) {
