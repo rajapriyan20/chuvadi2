@@ -106,8 +106,7 @@ import { ServiceLogModal } from './components/modals/ServiceLogModal';
 import { TodoModal } from './components/modals/TodoModal';
 import { EntityModal } from './components/modals/EntityModal';
 import { ExportModal } from './components/modals/ExportModal';
-import { SettingsModal } from './components/modals/SettingsModal';
-import { NotificationSettingsModal } from './components/modals/NotificationSettingsModal';
+import { SettingsPage, type SettingsCategoryId } from './components/settings/SettingsPage';
 import { NotificationsModal } from './components/modals/NotificationsModal';
 import { ExitConfirmModal } from './components/modals/ExitConfirmModal';
 import { 
@@ -302,7 +301,7 @@ export function App() {
   const [isEntityModalOpen, setIsEntityModalOpen] = useState(false);
   const [isExportModalOpen, setIsExportModalOpen] = useState(false);
   const [isSettingsModalOpen, setIsSettingsModalOpen] = useState(false);
-  const [settingsInitialPage, setSettingsInitialPage] = useState<'main' | 'cloud-sync'>('main');
+  const [settingsInitialCategory, setSettingsInitialCategory] = useState<SettingsCategoryId | null>(null);
   const [syncStatus, setSyncStatus] = useState<CloudSyncStatus>(() => getCloudSyncStatus());
   const [driveBackupSettings, setDriveBackupSettings] = useState<DriveBackupSettings>(() => ({
     ...DEFAULT_DRIVE_BACKUP_SETTINGS
@@ -312,7 +311,6 @@ export function App() {
   const [driveNeedsReauth, setDriveNeedsReauth] = useState(false);
   const [driveBackupError, setDriveBackupError] = useState<string | null>(null);
   const [driveBackupSuccess, setDriveBackupSuccess] = useState<string | null>(null);
-  const [isNotificationSettingsOpen, setIsNotificationSettingsOpen] = useState(false);
   const [isNotificationsListOpen, setIsNotificationsListOpen] = useState(false);
   const [isExitModalOpen, setIsExitModalOpen] = useState(false);
 
@@ -355,8 +353,6 @@ export function App() {
     isTodoModalOpen ||
     isEntityModalOpen ||
     isExportModalOpen ||
-    isSettingsModalOpen ||
-    isNotificationSettingsOpen ||
     isNotificationsListOpen ||
     isExitModalOpen
   );
@@ -376,12 +372,9 @@ export function App() {
       setIsNotificationsListOpen(false);
       return true;
     }
-    if (isNotificationSettingsOpen) {
-      setIsNotificationSettingsOpen(false);
-      return true;
-    }
     if (isSettingsModalOpen) {
       setIsSettingsModalOpen(false);
+      setSettingsInitialCategory(null);
       return true;
     }
     if (isExportModalOpen) {
@@ -1718,6 +1711,22 @@ export function App() {
     });
   };
 
+  const handleResetAllTabsVisible = () => {
+    const allVisible: TabVisibilityMap = {
+      dashboard: true,
+      finance: true,
+      garage: true,
+      todos: true,
+      calendar: true,
+      exercise: true,
+      menstrual: true,
+      reports: true,
+      ai: true
+    };
+    setTabVisibility(allVisible);
+    localStorage.setItem('chuvadi_tab_visibility', JSON.stringify(allVisible));
+  };
+
   // Calendar Event Handlers
   const handleSaveCalendarEvent = async (event: Omit<CalendarEvent, 'id'> & { id?: string }) => {
     const id = event.id || createDocId('calendar_events', user);
@@ -1882,6 +1891,8 @@ export function App() {
       setDriveNeedsReauth(false);
       setDriveBackupError(null);
       setDriveBackupSuccess(null);
+      setIsSettingsModalOpen(false);
+      setSettingsInitialCategory(null);
       autoDriveAttemptedKeyRef.current = '';
       clearGmailSession();
     } catch (err) {
@@ -1910,6 +1921,8 @@ export function App() {
     setDriveNeedsReauth(false);
     setDriveBackupError(null);
     setDriveBackupSuccess(null);
+    setIsSettingsModalOpen(false);
+    setSettingsInitialCategory(null);
     autoDriveAttemptedKeyRef.current = '';
   };
 
@@ -1976,6 +1989,45 @@ export function App() {
 
   const isCurrentGuest = Boolean(guestMode && !user);
 
+  // 2b. Dedicated Full-Screen Settings Page
+  if (isSettingsModalOpen) {
+    return (
+      <SettingsPage
+        isOpen={isSettingsModalOpen}
+        initialCategory={settingsInitialCategory}
+        onClose={() => {
+          setIsSettingsModalOpen(false);
+          setSettingsInitialCategory(null);
+        }}
+        syncStatus={syncStatus}
+        notificationSettings={notificationSettings}
+        onNotificationSettingsUpdated={handleNotificationSettingsUpdated}
+        user={user}
+        isGuestMode={isCurrentGuest}
+        onLogin={loginWithGoogle}
+        onLogout={handleLogout}
+        onExitGuestMode={handleExitGuestMode}
+        onSeedData={handleSeedForActiveUser}
+        onClearUserData={handleClearActiveUser}
+        onClearCache={clearLocalCache}
+        tabVisibility={tabVisibility}
+        onToggleTabVisibility={handleToggleTabVisibility}
+        onResetAllTabsVisible={handleResetAllTabsVisible}
+        isOnline={isOnline}
+        driveBackupSettings={driveBackupSettings}
+        isDriveBackingUp={isDriveBackingUp}
+        isDriveConnecting={isDriveConnecting}
+        driveNeedsReauth={driveNeedsReauth}
+        driveBackupError={driveBackupError}
+        driveBackupSuccess={driveBackupSuccess}
+        onConnectDrive={handleConnectDrive}
+        onDisconnectDrive={handleDisconnectDrive}
+        onBackupDriveNow={handleManualDriveBackup}
+        onDownloadBackupJson={handleDownloadBackupJson}
+      />
+    );
+  }
+
   // 3. Main Authenticated / Guest App Screen
   return (
     <div className="min-h-screen bg-[var(--theme-bg,#0a0d12)] text-slate-100 flex flex-col font-sans selection:bg-amber-500 selection:text-slate-950 transition-colors duration-200">
@@ -1997,11 +2049,11 @@ export function App() {
         onOpenAi={() => handleSelectTab('ai')}
         onOpenExport={() => setIsExportModalOpen(true)}
         onOpenSettings={() => {
-          setSettingsInitialPage('main');
+          setSettingsInitialCategory(null);
           setIsSettingsModalOpen(true);
         }}
         onOpenSyncSettings={() => {
-          setSettingsInitialPage('cloud-sync');
+          setSettingsInitialCategory('cloud-sync');
           setIsSettingsModalOpen(true);
         }}
         syncStatus={syncStatus}
@@ -2010,7 +2062,10 @@ export function App() {
             ? `Drive Backup: ${formatDriveBackupStatusTimestamp(driveBackupSettings)}`
             : undefined
         }
-        onOpenNotificationSettings={() => setIsNotificationSettingsOpen(true)}
+        onOpenNotificationSettings={() => {
+          setSettingsInitialCategory('notifications');
+          setIsSettingsModalOpen(true);
+        }}
         onOpenNotifications={() => setIsNotificationsListOpen(true)}
         notificationsEnabled={notificationSettings.enabled}
         onLogin={loginWithGoogle}
@@ -2037,10 +2092,13 @@ export function App() {
         }}
         onOpenExport={() => setIsExportModalOpen(true)}
         onOpenSettings={() => {
-          setSettingsInitialPage('main');
+          setSettingsInitialCategory(null);
           setIsSettingsModalOpen(true);
         }}
-        onOpenNotificationSettings={() => setIsNotificationSettingsOpen(true)}
+        onOpenNotificationSettings={() => {
+          setSettingsInitialCategory('notifications');
+          setIsSettingsModalOpen(true);
+        }}
         onOpenNotifications={() => setIsNotificationsListOpen(true)}
         notificationsEnabled={notificationSettings.enabled}
         unreadNotificationsCount={unreadNotificationsCount}
@@ -2445,46 +2503,7 @@ export function App() {
         }}
       />
 
-      {/* 9. Settings Modal */}
-      <SettingsModal
-        isOpen={isSettingsModalOpen}
-        onClose={() => {
-          setIsSettingsModalOpen(false);
-          setSettingsInitialPage('main');
-        }}
-        initialPage={settingsInitialPage}
-        syncStatus={syncStatus}
-        user={user}
-        isGuestMode={isCurrentGuest}
-        onLogin={loginWithGoogle}
-        onExitGuestMode={handleExitGuestMode}
-        onSeedData={handleSeedForActiveUser}
-        onClearUserData={handleClearActiveUser}
-        onClearCache={clearLocalCache}
-        tabVisibility={tabVisibility}
-        onToggleTabVisibility={handleToggleTabVisibility}
-        onOpenNotificationSettings={() => setIsNotificationSettingsOpen(true)}
-        isOnline={isOnline}
-        driveBackupSettings={driveBackupSettings}
-        isDriveBackingUp={isDriveBackingUp}
-        isDriveConnecting={isDriveConnecting}
-        driveNeedsReauth={driveNeedsReauth}
-        driveBackupError={driveBackupError}
-        driveBackupSuccess={driveBackupSuccess}
-        onConnectDrive={handleConnectDrive}
-        onDisconnectDrive={handleDisconnectDrive}
-        onBackupDriveNow={handleManualDriveBackup}
-        onDownloadBackupJson={handleDownloadBackupJson}
-      />
-
-      {/* 10. Dedicated Notification Settings Modal */}
-      <NotificationSettingsModal
-        isOpen={isNotificationSettingsOpen}
-        onClose={() => setIsNotificationSettingsOpen(false)}
-        onSettingsUpdated={handleNotificationSettingsUpdated}
-      />
-
-      {/* 11. In-App Notifications Tray Modal with Mark as Read */}
+      {/* 9. In-App Notifications Tray Modal with Mark as Read */}
       <NotificationsModal
         isOpen={isNotificationsListOpen}
         onClose={() => setIsNotificationsListOpen(false)}
@@ -2495,7 +2514,8 @@ export function App() {
         onClearAll={handleClearAllNotifications}
         onOpenSettings={() => {
           setIsNotificationsListOpen(false);
-          setIsNotificationSettingsOpen(true);
+          setSettingsInitialCategory('notifications');
+          setIsSettingsModalOpen(true);
         }}
         onSelectTab={handleSelectTab}
       />

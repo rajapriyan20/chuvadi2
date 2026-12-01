@@ -156,25 +156,43 @@ export const FinanceTab: React.FC<FinanceTabProps> = ({
   const [showSortMenu, setShowSortMenu] = useState(false);
 
   const availableCategories = useMemo(() => {
-    return getAllExpenseCategories(transactions.map(t => t.category));
+    return getAllExpenseCategories(transactions.map(t => String(t?.category ?? '')));
   }, [transactions]);
 
   // Filter & sort transactions
   const filteredTransactions = useMemo(() => {
+    const accountNameById = new Map<string, string>();
+    for (const acc of accounts) {
+      if (acc?.id) {
+        accountNameById.set(acc.id, String(acc.name ?? '').toLowerCase());
+      }
+    }
+
+    const normalizedSearch = searchTerm.trim().toLowerCase();
+
     const list = transactions.filter((t) => {
+      if (!t) return false;
       if (typeFilter !== 'ALL' && t.type !== typeFilter) return false;
-      if (categoryFilter !== 'ALL' && t.category !== categoryFilter) return false;
+      if (categoryFilter !== 'ALL' && String(t.category ?? '') !== categoryFilter) return false;
       if (selectedAccountId !== 'ALL') {
         if (t.fromAccountId !== selectedAccountId && t.toAccountId !== selectedAccountId) {
           return false;
         }
       }
-      if (searchTerm) {
-        const s = searchTerm.toLowerCase();
+      if (normalizedSearch) {
+        const desc = String(t.description ?? '').toLowerCase();
+        const cat = String(t.category ?? '').toLowerCase();
+        const amt = String(t.amount ?? '').toLowerCase();
+        const notes = String(t.notes ?? '').toLowerCase();
+        const fromAcc = t.fromAccountId ? (accountNameById.get(t.fromAccountId) || '') : '';
+        const toAcc = t.toAccountId ? (accountNameById.get(t.toAccountId) || '') : '';
         return (
-          t.description.toLowerCase().includes(s) ||
-          t.category.toLowerCase().includes(s) ||
-          String(t.amount).includes(s)
+          desc.includes(normalizedSearch) ||
+          cat.includes(normalizedSearch) ||
+          amt.includes(normalizedSearch) ||
+          notes.includes(normalizedSearch) ||
+          fromAcc.includes(normalizedSearch) ||
+          toAcc.includes(normalizedSearch)
         );
       }
       return true;
@@ -182,38 +200,38 @@ export const FinanceTab: React.FC<FinanceTabProps> = ({
 
     return [...list].sort((a, b) => {
       if (sortBy === 'DATE_DESC') {
-        const cmp = (b.date || '').localeCompare(a.date || '');
+        const cmp = String(b.date ?? '').localeCompare(String(a.date ?? ''));
         if (cmp !== 0) return cmp;
-        const timeCmp = (b.time || '00:00').localeCompare(a.time || '00:00');
+        const timeCmp = String(b.time ?? '00:00').localeCompare(String(a.time ?? '00:00'));
         if (timeCmp !== 0) return timeCmp;
-        return (b.timestamp || 0) - (a.timestamp || 0);
+        return (Number(b.timestamp) || 0) - (Number(a.timestamp) || 0);
       }
       if (sortBy === 'DATE_ASC') {
-        const cmp = (a.date || '').localeCompare(b.date || '');
+        const cmp = String(a.date ?? '').localeCompare(String(b.date ?? ''));
         if (cmp !== 0) return cmp;
-        const timeCmp = (a.time || '00:00').localeCompare(b.time || '00:00');
+        const timeCmp = String(a.time ?? '00:00').localeCompare(String(b.time ?? '00:00'));
         if (timeCmp !== 0) return timeCmp;
-        return (a.timestamp || 0) - (b.timestamp || 0);
+        return (Number(a.timestamp) || 0) - (Number(b.timestamp) || 0);
       }
       if (sortBy === 'AMOUNT_DESC') {
-        const cmp = (b.amount || 0) - (a.amount || 0);
+        const cmp = (Number(b.amount) || 0) - (Number(a.amount) || 0);
         if (cmp !== 0) return cmp;
-        return (b.date || '').localeCompare(a.date || '');
+        return String(b.date ?? '').localeCompare(String(a.date ?? ''));
       }
       if (sortBy === 'AMOUNT_ASC') {
-        const cmp = (a.amount || 0) - (b.amount || 0);
+        const cmp = (Number(a.amount) || 0) - (Number(b.amount) || 0);
         if (cmp !== 0) return cmp;
-        return (b.date || '').localeCompare(a.date || '');
+        return String(b.date ?? '').localeCompare(String(a.date ?? ''));
       }
       if (sortBy === 'ENTRY_DESC') {
-        return (b.timestamp || 0) - (a.timestamp || 0);
+        return (Number(b.timestamp) || 0) - (Number(a.timestamp) || 0);
       }
       if (sortBy === 'ENTRY_ASC') {
-        return (a.timestamp || 0) - (b.timestamp || 0);
+        return (Number(a.timestamp) || 0) - (Number(b.timestamp) || 0);
       }
       return 0;
     });
-  }, [transactions, typeFilter, categoryFilter, selectedAccountId, searchTerm, sortBy]);
+  }, [transactions, accounts, typeFilter, categoryFilter, selectedAccountId, searchTerm, sortBy]);
 
   // Summary Metrics computed from filtered transactions (excluding disabled)
   const summaryMetrics = useMemo(() => {
@@ -800,7 +818,7 @@ export const FinanceTab: React.FC<FinanceTabProps> = ({
                                     </div>
                                   ) : (
                                     <div className="text-xs font-bold text-white truncate group-hover:text-amber-300 transition-colors">
-                                      {t.description}
+                                      {t.description || t.category || 'Untitled Transaction'}
                                     </div>
                                   )}
 
@@ -828,11 +846,11 @@ export const FinanceTab: React.FC<FinanceTabProps> = ({
                                       </>
                                     )}
 
-                                    {t.odometer && (
+                                    {t.odometer !== undefined && t.odometer !== null && !Number.isNaN(Number(t.odometer)) && Number(t.odometer) > 0 && (
                                       <>
                                         <span aria-hidden="true" className="text-slate-600">·</span>
                                         <span className="text-slate-400 font-mono">
-                                          {t.odometer.toLocaleString()} km
+                                          {Number(t.odometer).toLocaleString()} km
                                         </span>
                                       </>
                                     )}
@@ -860,7 +878,7 @@ export const FinanceTab: React.FC<FinanceTabProps> = ({
                                     : `+${formatCurrency(t.amount)}`}
                                 </div>
                                 <div className="text-[10px] text-slate-500 capitalize flex items-center justify-end gap-1 mt-0.5">
-                                  <span>{isExpense && t.amount < 0 ? 'expense · cashback' : t.type.toLowerCase()}</span>
+                                  <span>{isExpense && t.amount < 0 ? 'expense · cashback' : String(t.type || 'transaction').toLowerCase()}</span>
                                   {t.disabled && (
                                     <span className="text-[9px] font-bold px-1 py-0.2 rounded bg-amber-500/15 text-amber-400 border border-amber-500/30">
                                       Disabled
@@ -927,7 +945,7 @@ export const FinanceTab: React.FC<FinanceTabProps> = ({
 
                             {/* Description */}
                             <td className="py-2.5 px-3.5 max-w-[220px] truncate font-medium text-white group-hover:text-amber-300 transition-colors">
-                              {t.description}
+                              {t.description || (isTransfer ? `${fromAccountName} → ${toAccountName}` : t.category || 'Untitled Transaction')}
                               {t.isFuel && t.fuelLiters && (
                                 <span className="ml-1.5 text-[10px] text-amber-400 font-mono">
                                   ({t.fuelLiters}L)
@@ -968,7 +986,7 @@ export const FinanceTab: React.FC<FinanceTabProps> = ({
                                     : 'text-emerald-400'
                                 }`}
                               >
-                                {isExpense && t.amount < 0 ? 'CASHBACK' : t.type}
+                                {isExpense && t.amount < 0 ? 'CASHBACK' : (t.type || 'TXN')}
                               </span>
                             </td>
 
