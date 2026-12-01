@@ -799,12 +799,9 @@ export function App() {
 
       const baseSettings: DriveBackupSettings = {
         ...driveBackupSettingsRef.current,
-        connected: true,
         connectedEmail: connectedEmail || user.email || null,
         updatedAt: Date.now()
       };
-      setDriveBackupSettings(baseSettings);
-      await saveDriveBackupSettings(baseSettings, user);
 
       // Immediately save an initial backup snapshot upon connecting
       setIsDriveBackingUp(true);
