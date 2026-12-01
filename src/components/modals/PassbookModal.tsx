@@ -21,11 +21,17 @@ import {
 } from 'lucide-react';
 import { formatCurrency, formatDate, getTransferFlowStyle } from '../../utils/formatters';
 import type { Account, Transaction } from '../../types';
-import { getSettlementStatus, getStoredSettlementTolerance } from '../../utils/settlement';
+import {
+  buildMappedGroupsForPassbook,
+  getMappedTransactionIds,
+  getSettlementStatus,
+  getStoredSettlementTolerance
+} from '../../utils/settlement';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { useBodyScrollLock } from '../../hooks/useBodyScrollLock';
 import { registerBackHandler } from '../../utils/backNavigation';
+import { RecoStrip } from '../finance/RecoStrip';
 
 interface PassbookModalProps {
   isOpen: boolean;
@@ -35,6 +41,7 @@ interface PassbookModalProps {
   accounts?: Account[];
   onSelectTxn: (txn: Transaction) => void;
   onAddTransaction?: (account: Account) => void;
+  onSaveAccount?: (account: Account) => Promise<void>;
 }
 
 type DatePreset = 'all' | 'this_month' | 'last_month' | 'last_30_days' | 'this_year' | 'custom';
@@ -46,7 +53,8 @@ export const PassbookModal: React.FC<PassbookModalProps> = ({
   transactions,
   accounts = [],
   onSelectTxn,
-  onAddTransaction
+  onAddTransaction,
+  onSaveAccount
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [tolerance, setTolerance] = useState<number>(() => getStoredSettlementTolerance());
@@ -300,56 +308,7 @@ export const PassbookModal: React.FC<PassbookModalProps> = ({
   // Grouped transactions based on settlement mapping for toggle view
   const mappedGroupsData = useMemo(() => {
     if (!account || !account.enableMapping) return { groups: [], unmapped: [] };
-
-    const processedIds = new Set<string>();
-    const groups: {
-      parent: Transaction;
-      settlements: Transaction[];
-      status: ReturnType<typeof getSettlementStatus>;
-    }[] = [];
-    const unmapped: Transaction[] = [];
-
-    // Pass 1: Identify all parent transactions (transactions that have child transactions mapped to them)
-    for (const t of accountTxns) {
-      if (processedIds.has(t.id)) continue;
-
-      const children = transactions.filter(c => c.mappedTransactionId === t.id);
-      if (children.length > 0) {
-        processedIds.add(t.id);
-        children.forEach(c => processedIds.add(c.id));
-        groups.push({
-          parent: t,
-          settlements: children.sort((a, b) => (a.date || '').localeCompare(b.date || '')),
-          status: getSettlementStatus(t, transactions, tolerance)
-        });
-      }
-    }
-
-    // Pass 2: If a transaction is a child settlement whose parent wasn't added yet
-    for (const t of accountTxns) {
-      if (processedIds.has(t.id)) continue;
-
-      if (t.mappedTransactionId) {
-        const parent = transactions.find(p => p.id === t.mappedTransactionId);
-        if (parent) {
-          processedIds.add(t.id);
-          processedIds.add(parent.id);
-          const allSiblings = transactions.filter(c => c.mappedTransactionId === parent.id);
-          allSiblings.forEach(c => processedIds.add(c.id));
-          groups.push({
-            parent,
-            settlements: allSiblings.sort((a, b) => (a.date || '').localeCompare(b.date || '')),
-            status: getSettlementStatus(parent, transactions, tolerance)
-          });
-        } else {
-          unmapped.push(t);
-        }
-      } else {
-        unmapped.push(t);
-      }
-    }
-
-    return { groups, unmapped };
+    return buildMappedGroupsForPassbook(accountTxns, transactions, tolerance);
   }, [account, accountTxns, transactions, tolerance]);
 
   // Preview count for PDF export
@@ -873,21 +832,14 @@ export const PassbookModal: React.FC<PassbookModalProps> = ({
           </div>
         </div>
 
-        {/* Side-by-Side Cur Bal & Date of Reco Strip */}
-        <div className="px-4 sm:px-8 py-2 bg-[#0d1217] border-b border-slate-800/80 shrink-0 flex items-center gap-2.5 sm:gap-4 overflow-x-auto whitespace-nowrap scrollbar-none">
-          <div className="flex items-center gap-2 bg-[#161c24] px-3 py-1 rounded-xl border border-amber-500/30 bg-amber-500/5 shrink-0">
-            <span className="text-[10px] uppercase font-bold text-amber-400 shrink-0">Cur Bal:</span>
-            <span className="text-sm sm:text-base font-extrabold text-amber-200 font-mono shrink-0">
-              {formatCurrency(currentBalance)}
-            </span>
-          </div>
-          {account.reconciledDate && (
-            <div className="flex items-center gap-2 bg-[#121820] px-3 py-1 rounded-xl border border-slate-800 text-xs shrink-0">
-              <span className="text-[10px] font-semibold text-slate-400 uppercase tracking-wider shrink-0">Date of Reco:</span>
-              <span className="text-slate-200 font-mono">{formatDate(account.reconciledDate)}</span>
-            </div>
-          )}
-        </div>
+        {/* Side-by-Side Cur Bal, Date & Time of Reco & Reco Amount Strip */}
+        <RecoStrip
+          account={account}
+          currentBalance={currentBalance}
+          transactions={transactions}
+          onUpdateAccount={onSaveAccount}
+          balanceLabel="Cur Bal:"
+        />
 
         {/* Mapping Summary Bar (if account has enableMapping enabled) */}
         {account.enableMapping && settlementStats && (
@@ -1140,23 +1092,21 @@ export const PassbookModal: React.FC<PassbookModalProps> = ({
             /* GROUPED BY MAPPING VIEW */
             <div className="space-y-4">
               {mappedGroupsData.groups.map((group) => {
-                const parent = group.parent;
-                const isParentTransfer = parent.type === 'TRANSFER';
-                const isParentDebit = parent.fromAccountId === account.id;
-                const parentTransferStyle = isParentTransfer ? getTransferFlowStyle(parent, accounts, account.id) : null;
-                const parentFromAcc = accounts?.find(a => a.id === parent.fromAccountId)?.name || 'Source Account';
-                const parentToAcc = accounts?.find(a => a.id === parent.toAccountId)?.name || 'Destination Account';
-                const runningBal = runningBalancesMap.get(parent.id);
-                const isSingleSettledGroup = group.status.isSettled && group.settlements.length === 1;
+                const isSingleSettledGroup =
+                  group.status.isSettled &&
+                  group.parents.length === 1 &&
+                  group.settlements.length === 1;
 
                 return (
-                  <div key={parent.id} className="bg-[#121820] rounded-2xl border border-slate-800/90 overflow-hidden shadow-sm">
-                    {/* Mapped Group Header: Status & Total Settled (Omitted if only one settlement entry and group is settled) */}
+                  <div key={group.id} className="bg-[#121820] rounded-2xl border border-slate-800/90 overflow-hidden shadow-sm">
+                    {/* Mapped Group Header: Status & Total Settled */}
                     {!isSingleSettledGroup && (
                       <div className="px-4 py-2.5 bg-[#161d28] border-b border-slate-800/80 flex items-center justify-between text-xs flex-wrap gap-2">
                         <div className="flex items-center gap-2">
                           <Link2 size={13} className="text-amber-400" />
-                          <span className="font-bold text-slate-200">Mapped Group</span>
+                          <span className="font-bold text-slate-200">
+                            Mapped Group{group.parents.length > 1 ? ` (${group.parents.length} entries)` : ''}
+                          </span>
                           {group.status.isSettled ? (
                             <span className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-400 bg-emerald-500/15 border border-emerald-500/30 px-2 py-0.5 rounded-full">
                               <CheckCircle2 size={11} /> Settled
@@ -1168,97 +1118,111 @@ export const PassbookModal: React.FC<PassbookModalProps> = ({
                           )}
                         </div>
                         <div className="text-[11px] font-mono text-slate-400">
-                          Settled: <span className="text-emerald-400 font-semibold">{formatCurrency(group.status.totalSettled)}</span> / {formatCurrency(parent.amount)}
+                          Settled: <span className="text-emerald-400 font-semibold">{formatCurrency(group.status.totalSettled)}</span> / {formatCurrency(group.status.primaryTotal)}
                         </div>
                       </div>
                     )}
 
-                    {/* Primary / Parent Transaction */}
-                    <div
-                      onClick={() => onSelectTxn(parent)}
-                      className="p-3.5 bg-[#0e141c] hover:bg-slate-800/50 cursor-pointer transition flex items-center justify-between gap-3 border-b border-slate-800/50"
-                      title="Click to view primary transaction"
-                    >
-                      <div className="flex items-center gap-3 min-w-0">
-                        <div
-                          className={`w-8 h-8 rounded-xl shrink-0 flex items-center justify-center ${
-                            isParentTransfer
-                              ? parentTransferStyle?.badgeBgClass
-                              : (isParentDebit && parent.amount >= 0)
-                              ? 'bg-rose-500/15 text-rose-400'
-                              : 'bg-emerald-500/15 text-emerald-400'
-                          }`}
-                        >
-                          {isParentTransfer ? (
-                            <ArrowRightLeft size={15} />
-                          ) : (isParentDebit && parent.amount >= 0) ? (
-                            <ArrowUpRight size={15} />
-                          ) : (
-                            <ArrowDownLeft size={15} />
-                          )}
-                        </div>
+                    {/* Primary / Parent Transactions */}
+                    <div className="divide-y divide-slate-800/50 border-b border-slate-800/50">
+                      {group.parents.map((parent) => {
+                        const isParentTransfer = parent.type === 'TRANSFER';
+                        const isParentDebit = parent.fromAccountId === account.id;
+                        const parentTransferStyle = isParentTransfer ? getTransferFlowStyle(parent, accounts, account.id) : null;
+                        const parentFromAcc = accounts?.find(a => a.id === parent.fromAccountId)?.name || 'Source Account';
+                        const parentToAcc = accounts?.find(a => a.id === parent.toAccountId)?.name || 'Destination Account';
+                        const runningBal = runningBalancesMap.get(parent.id);
 
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            {isParentTransfer ? (
-                              <div className="text-xs font-bold text-white flex items-center gap-1.5">
-                                <span className="text-slate-200">{parentFromAcc}</span>
-                                <ArrowRight size={12} className="text-blue-400 shrink-0" />
-                                <span className="text-slate-200">{parentToAcc}</span>
+                        return (
+                          <div
+                            key={parent.id}
+                            onClick={() => onSelectTxn(parent)}
+                            className="p-3.5 bg-[#0e141c] hover:bg-slate-800/50 cursor-pointer transition flex items-center justify-between gap-3"
+                            title="Click to view primary transaction"
+                          >
+                            <div className="flex items-center gap-3 min-w-0">
+                              <div
+                                className={`w-8 h-8 rounded-xl shrink-0 flex items-center justify-center ${
+                                  isParentTransfer
+                                    ? parentTransferStyle?.badgeBgClass
+                                    : (isParentDebit && parent.amount >= 0)
+                                    ? 'bg-rose-500/15 text-rose-400'
+                                    : 'bg-emerald-500/15 text-emerald-400'
+                                }`}
+                              >
+                                {isParentTransfer ? (
+                                  <ArrowRightLeft size={15} />
+                                ) : (isParentDebit && parent.amount >= 0) ? (
+                                  <ArrowUpRight size={15} />
+                                ) : (
+                                  <ArrowDownLeft size={15} />
+                                )}
                               </div>
-                            ) : (
-                              <div className="text-xs font-semibold text-white tracking-tight truncate">
-                                {parent.description}
+
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  {isParentTransfer ? (
+                                    <div className="text-xs font-bold text-white flex items-center gap-1.5">
+                                      <span className="text-slate-200">{parentFromAcc}</span>
+                                      <ArrowRight size={12} className="text-blue-400 shrink-0" />
+                                      <span className="text-slate-200">{parentToAcc}</span>
+                                    </div>
+                                  ) : (
+                                    <div className="text-xs font-semibold text-white tracking-tight truncate">
+                                      {parent.description}
+                                    </div>
+                                  )}
+                                </div>
+
+                                <div className="text-[10px] text-slate-400 flex items-center gap-2 mt-0.5 flex-wrap">
+                                  <span className="font-mono">{formatDate(parent.date)}</span>
+                                  {(() => {
+                                    const cat = (parent.category || '').trim();
+                                    if (!cat || ['EXPENSE', 'INCOME', 'TRANSFER', 'GENERAL'].includes(cat.toUpperCase())) return null;
+                                    return (
+                                      <>
+                                        <span>•</span>
+                                        <span className="text-amber-300/80 truncate max-w-[150px]">{cat}</span>
+                                      </>
+                                    );
+                                  })()}
+                                </div>
                               </div>
-                            )}
-                          </div>
+                            </div>
 
-                          <div className="text-[10px] text-slate-400 flex items-center gap-2 mt-0.5 flex-wrap">
-                            <span className="font-mono">{formatDate(parent.date)}</span>
-                            {(() => {
-                              const cat = (parent.category || '').trim();
-                              if (!cat || ['EXPENSE', 'INCOME', 'TRANSFER', 'GENERAL'].includes(cat.toUpperCase())) return null;
-                              return (
-                                <>
-                                  <span>•</span>
-                                  <span className="text-amber-300/80 truncate max-w-[150px]">{cat}</span>
-                                </>
-                              );
-                            })()}
+                            {/* Parent Amount & Running Balance */}
+                            <div className="text-right shrink-0">
+                              <div
+                                className={`text-sm font-bold font-mono tabular-nums ${
+                                  parent.disabled
+                                    ? 'line-through text-slate-500 opacity-60'
+                                    : isParentTransfer
+                                    ? parentTransferStyle?.colorClass
+                                    : (isParentDebit && parent.amount >= 0)
+                                    ? 'text-rose-400'
+                                    : 'text-emerald-400'
+                                }`}
+                              >
+                                {isParentTransfer 
+                                  ? `${parentTransferStyle?.sign}${formatCurrency(parent.amount)}` 
+                                  : (isParentDebit && parent.amount >= 0) 
+                                  ? `-${formatCurrency(parent.amount)}` 
+                                  : `+${formatCurrency(Math.abs(parent.amount))}`}
+                              </div>
+                              {parent.disabled && (
+                                <span className="inline-block text-[9px] font-bold px-1 py-0.2 rounded bg-amber-500/15 text-amber-400 border border-amber-500/30">
+                                  Disabled
+                                </span>
+                              )}
+                              {runningBal !== undefined && (
+                                <div className="text-[11px] font-mono text-slate-400 font-medium tabular-nums mt-0.5">
+                                  Bal: {formatCurrency(runningBal)}
+                                </div>
+                              )}
+                            </div>
                           </div>
-                        </div>
-                      </div>
-
-                      {/* Parent Amount & Running Balance */}
-                      <div className="text-right shrink-0">
-                        <div
-                          className={`text-sm font-bold font-mono tabular-nums ${
-                            parent.disabled
-                              ? 'line-through text-slate-500 opacity-60'
-                              : isParentTransfer
-                              ? parentTransferStyle?.colorClass
-                              : (isParentDebit && parent.amount >= 0)
-                              ? 'text-rose-400'
-                              : 'text-emerald-400'
-                          }`}
-                        >
-                          {isParentTransfer 
-                            ? `${parentTransferStyle?.sign}${formatCurrency(parent.amount)}` 
-                            : (isParentDebit && parent.amount >= 0) 
-                            ? `-${formatCurrency(parent.amount)}` 
-                            : `+${formatCurrency(Math.abs(parent.amount))}`}
-                        </div>
-                        {parent.disabled && (
-                          <span className="inline-block text-[9px] font-bold px-1 py-0.2 rounded bg-amber-500/15 text-amber-400 border border-amber-500/30">
-                            Disabled
-                          </span>
-                        )}
-                        {runningBal !== undefined && (
-                          <div className="text-[11px] font-mono text-slate-400 font-medium tabular-nums mt-0.5">
-                            Bal: {formatCurrency(runningBal)}
-                          </div>
-                        )}
-                      </div>
+                        );
+                      })}
                     </div>
 
                     {/* Settlement Entries Down Below */}
@@ -1466,7 +1430,7 @@ export const PassbookModal: React.FC<PassbookModalProps> = ({
               {accountTxns.map((txn) => {
                 const isTransfer = txn.type === 'TRANSFER';
                 const isDebit = txn.fromAccountId === account.id;
-                const isSettlementMapped = Boolean(txn.mappedTransactionId);
+                const isSettlementMapped = getMappedTransactionIds(txn).length > 0;
                 const transferStyle = isTransfer ? getTransferFlowStyle(txn, accounts, account.id) : null;
                 const settlementInfo = account.enableMapping 
                   ? getSettlementStatus(txn, transactions, tolerance) 

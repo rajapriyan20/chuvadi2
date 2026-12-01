@@ -26,7 +26,8 @@ import {
   Landmark,
   Ban,
   CheckCircle,
-  Repeat
+  Repeat,
+  Search
 } from 'lucide-react';
 import { 
   DEFAULT_CATEGORIES, 
@@ -39,7 +40,13 @@ import {
   getTodayLocalDateString 
 } from '../../utils/formatters';
 import type { Account, Transaction, TransactionType, Vehicle } from '../../types';
-import { getUnsettledTransactionsForAccount, getStoredSettlementTolerance, type UnsettledTransactionItem } from '../../utils/settlement';
+import {
+  getMappedTransactionIds,
+  getSettlementStatus,
+  getUnsettledTransactionsForAccount,
+  getStoredSettlementTolerance,
+  type UnsettledTransactionItem
+} from '../../utils/settlement';
 import { useBodyScrollLock } from '../../hooks/useBodyScrollLock';
 import { registerBackHandler } from '../../utils/backNavigation';
 
@@ -117,7 +124,8 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
   const [categoryError, setCategoryError] = useState('');
   const [fromAccountId, setFromAccountId] = useState<string>('');
   const [toAccountId, setToAccountId] = useState<string>('');
-  const [mappedTransactionId, setMappedTransactionId] = useState<string | null>(null);
+  const [mappedTransactionIds, setMappedTransactionIds] = useState<string[]>([]);
+  const [mappingSearch, setMappingSearch] = useState<string>('');
   const [date, setDate] = useState<string>(getTodayLocalDateString());
   const [time, setTime] = useState<string>('00:00');
   const [vehicleId, setVehicleId] = useState<string>('');
@@ -173,7 +181,8 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
         setCategory(initialData.category || 'Food & Dining');
         setFromAccountId(resolvedFrom);
         setToAccountId(resolvedTo);
-        setMappedTransactionId(initialData.mappedTransactionId || null);
+        setMappedTransactionIds(getMappedTransactionIds(initialData));
+        setMappingSearch('');
         setDate(initialData.date || getTodayLocalDateString());
         let initialTime = initialData.time;
         if (!initialTime && initialData.timestamp) {
@@ -195,7 +204,8 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
         setCategory('Food & Dining');
         setFromAccountId(accounts[0]?.id || '');
         setToAccountId(accounts[1]?.id || '');
-        setMappedTransactionId(null);
+        setMappedTransactionIds([]);
+        setMappingSearch('');
         setDate(getTodayLocalDateString());
         setTime('00:00');
         setVehicleId('');
@@ -225,7 +235,8 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
     return list;
   }, [type, fromAccountId, toAccountId, accounts]);
 
-  const isMappingEnabled = mappingAccounts.length > 0 || !!initialData?.mappedTransactionId;
+  const initialMappedIds = useMemo(() => getMappedTransactionIds(initialData), [initialData]);
+  const isMappingEnabled = mappingAccounts.length > 0 || initialMappedIds.length > 0;
 
   // Retrieve unsettled transactions across all mapping-enabled accounts involved
   const unsettledTransactions = useMemo(() => {
@@ -239,15 +250,17 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
     const seen = new Set<string>();
     const result: (UnsettledTransactionItem & { accountName?: string })[] = [];
 
-    if (initialData?.mappedTransactionId) {
-      const existingParent = allTransactions.find(t => t.id === initialData.mappedTransactionId);
+    for (const parentId of initialMappedIds) {
+      if (seen.has(parentId)) continue;
+      const existingParent = allTransactions.find(t => t.id === parentId);
       if (existingParent) {
         seen.add(existingParent.id);
         const parentAcc = accounts.find(a => a.id === existingParent.fromAccountId || a.id === existingParent.toAccountId);
+        const status = getSettlementStatus(existingParent, allTransactions, tolerance);
         result.push({
           ...existingParent,
-          remainingDifference: 0,
-          totalSettled: existingParent.amount,
+          remainingDifference: status.remainingDifference,
+          totalSettled: status.totalSettled,
           accountName: parentAcc?.name
         });
       }
@@ -261,6 +274,8 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
         initialData?.id
       );
       for (const t of txns) {
+        // Avoid circular self-links if another transaction already maps to initialData
+        if (initialData?.id && getMappedTransactionIds(t).includes(initialData.id)) continue;
         if (!seen.has(t.id)) {
           seen.add(t.id);
           result.push({
@@ -272,7 +287,35 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
     }
 
     return result.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
-  }, [isMappingEnabled, mappingAccounts, accounts, allTransactions, initialData?.id, initialData?.mappedTransactionId]);
+  }, [isMappingEnabled, mappingAccounts, accounts, allTransactions, initialData?.id, initialMappedIds]);
+
+  const filteredMappingOptions = useMemo(() => {
+    const q = mappingSearch.trim().toLowerCase();
+    if (!q) return unsettledTransactions;
+    return unsettledTransactions.filter((opt) =>
+      opt.description?.toLowerCase().includes(q) ||
+      opt.category?.toLowerCase().includes(q) ||
+      opt.date?.includes(q) ||
+      String(opt.amount).includes(q) ||
+      opt.accountName?.toLowerCase().includes(q)
+    );
+  }, [unsettledTransactions, mappingSearch]);
+
+  const selectedMappingItems = useMemo(
+    () => unsettledTransactions.filter((opt) => mappedTransactionIds.includes(opt.id)),
+    [unsettledTransactions, mappedTransactionIds]
+  );
+
+  const selectedMappingTotal = useMemo(
+    () => selectedMappingItems.reduce((sum, item) => sum + (Number(item.amount) || 0), 0),
+    [selectedMappingItems]
+  );
+
+  const toggleMappedTransactionId = (id: string) => {
+    setMappedTransactionIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  };
 
   // Categorize available categories: already used in transactions vs unused, sorted alphabetically
   const { usedCategories, unusedCategories } = useMemo(() => {
@@ -436,6 +479,10 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
         }
       } catch {}
 
+      const resolvedMappedIds = isMappingEnabled
+        ? mappedTransactionIds
+        : getMappedTransactionIds(initialData);
+
       await onSave({
         id: isDuplicateNewRecord ? undefined : (initialData?.id ? initialData.id : undefined),
         type,
@@ -444,7 +491,8 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
         category: type === 'TRANSFER' ? 'Transfer' : category,
         fromAccountId: (type === 'EXPENSE' || type === 'TRANSFER') ? fromAccountId : null,
         toAccountId: (type === 'INCOME' || type === 'TRANSFER') ? toAccountId : null,
-        mappedTransactionId: isMappingEnabled ? (mappedTransactionId || null) : (initialData?.mappedTransactionId || null),
+        mappedTransactionId: resolvedMappedIds[0] || null,
+        mappedTransactionIds: resolvedMappedIds.length > 0 ? resolvedMappedIds : null,
         date,
         time: chosenTime,
         timestamp: isDuplicateNewRecord ? computedTimestamp : (initialData?.timestamp ? computedTimestamp : Date.now()),
@@ -490,8 +538,17 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
   const fromAccount = accounts.find(a => a.id === (initialData?.fromAccountId || fromAccountId));
   const toAccount = accounts.find(a => a.id === (initialData?.toAccountId || toAccountId));
   const linkedVehicle = vehicles.find(v => v.id === (initialData?.vehicleId || vehicleId));
-  const mappedTxn = initialData?.mappedTransactionId 
-    ? allTransactions.find(t => t.id === initialData.mappedTransactionId)
+  const mappedParents = initialData
+    ? getMappedTransactionIds(initialData)
+        .map(id => allTransactions.find(t => t.id === id))
+        .filter((t): t is Transaction => Boolean(t))
+    : [];
+  const mappedChildren = initialData?.id
+    ? allTransactions.filter(t => getMappedTransactionIds(t).includes(initialData.id))
+    : [];
+  const linkedTxnsForView = mappedParents.length > 0 ? mappedParents : mappedChildren;
+  const viewSettlementStatus = initialData
+    ? getSettlementStatus(initialData, allTransactions, getStoredSettlementTolerance())
     : null;
 
   return (
@@ -755,22 +812,48 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
               )}
 
               {/* Settlement Mapping Link (if mapped) */}
-              {mappedTxn && (
-                <div className="bg-[#0e141d] border border-blue-500/30 rounded-2xl p-4 space-y-2">
-                  <div className="text-[11px] font-bold uppercase tracking-wider text-blue-400 flex items-center gap-2">
-                    <Link2 size={14} />
-                    <span>Settlement Linkage</span>
+              {linkedTxnsForView.length > 0 && (
+                <div className="bg-[#0e141d] border border-blue-500/30 rounded-2xl p-4 space-y-2.5">
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-blue-400 flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-2">
+                      <Link2 size={14} />
+                      <span>
+                        {mappedParents.length > 0
+                          ? `Mapped Entries (${linkedTxnsForView.length})`
+                          : `Settlement Entries (${linkedTxnsForView.length})`}
+                      </span>
+                    </span>
+                    {viewSettlementStatus && (
+                      <span
+                        className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                          viewSettlementStatus.isSettled
+                            ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                            : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                        }`}
+                      >
+                        {viewSettlementStatus.isSettled
+                          ? 'Settled'
+                          : `Diff: ${formatCurrency(viewSettlementStatus.remainingDifference)}`}
+                      </span>
+                    )}
                   </div>
-                  <div className="bg-[#0a0d13] p-3 rounded-xl border border-slate-800/60 text-xs flex items-center justify-between">
-                    <div>
-                      <div className="text-white font-bold">{mappedTxn.description}</div>
-                      <div className="text-[11px] text-slate-400 mt-0.5">
-                        {formatDate(mappedTxn.date)} · {mappedTxn.category}
+                  <div className="space-y-1.5">
+                    {linkedTxnsForView.map((linked) => (
+                      <div
+                        key={linked.id}
+                        className="bg-[#0a0d13] p-2.5 rounded-xl border border-slate-800/60 text-xs flex items-center justify-between gap-3"
+                      >
+                        <div className="min-w-0">
+                          <div className="text-white font-bold truncate">{linked.description}</div>
+                          <div className="text-[11px] text-slate-400 mt-0.5">
+                            {formatDate(linked.date)} · {linked.category}
+                          </div>
+                        </div>
+                        <div className="text-right font-mono font-bold text-slate-200 shrink-0">
+                          {formatCurrency(linked.amount)}
+                        </div>
                       </div>
-                    </div>
-                    <div className="text-right font-mono font-bold text-slate-200">
-                      {formatCurrency(mappedTxn.amount)}
-                    </div>
+                    ))}
                   </div>
                 </div>
               )}
@@ -1159,42 +1242,177 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
                 </div>
               )}
 
-              {/* Mapping & Settlement Section */}
+              {/* Mapping & Settlement Section (Multi-Select) */}
               {isMappingEnabled && (
-                <div className="p-3.5 bg-[#0a0e14] rounded-2xl border border-amber-500/30 space-y-2">
-                  <label className="block text-[11px] font-semibold uppercase tracking-wider text-slate-300 flex items-center justify-between">
-                    <span className="flex items-center gap-1.5 text-amber-300 font-bold">
+                <div className="p-3.5 bg-[#0a0e14] rounded-2xl border border-amber-500/30 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span className="flex items-center gap-1.5 text-[11px] uppercase tracking-wider text-amber-300 font-bold">
                       <Link2 size={14} />
-                      <span>Map / Settle Against Unsettled Transaction</span>
+                      <span>Map / Settle Against Unsettled Entries</span>
                     </span>
-                    <span className="text-[10px] text-amber-400 font-mono font-semibold">
-                      {mappingAccounts.map(a => a.name).join(' / ') || 'Mapping Active'}
-                    </span>
-                  </label>
+                    <div className="flex items-center gap-1.5">
+                      {mappedTransactionIds.length > 0 && (
+                        <span className="px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/35 text-[10px] font-bold">
+                          {mappedTransactionIds.length} selected
+                        </span>
+                      )}
+                      <span className="text-[10px] text-amber-400/90 font-mono font-semibold">
+                        {mappingAccounts.map(a => a.name).join(' / ') || 'Mapping Active'}
+                      </span>
+                    </div>
+                  </div>
 
-                  <select
-                    id="txn-modal-mapped-transaction-select"
-                    value={mappedTransactionId || ''}
-                    onChange={(e) => setMappedTransactionId(e.target.value || null)}
-                    className="w-full bg-[#121820] border border-slate-700/80 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-amber-400 cursor-pointer"
-                  >
-                    <option value="">None / New Transaction (Do not link)</option>
-                    {unsettledTransactions.map((opt) => (
-                      <option key={opt.id} value={opt.id}>
-                        {type === 'TRANSFER' && opt.accountName ? `[${opt.accountName}] ` : ''}
-                        {formatDate(opt.date)} • {opt.description} — ₹{opt.amount} (Unsettled: ₹{opt.remainingDifference})
-                      </option>
-                    ))}
-                  </select>
+                  {/* Selected Summary & Amount Comparison */}
+                  {mappedTransactionIds.length > 0 && (
+                    <div className="p-2.5 rounded-xl bg-[#121820] border border-amber-500/25 space-y-2">
+                      <div className="flex items-center justify-between gap-2 flex-wrap text-[11px]">
+                        <div className="flex items-center gap-2 font-mono">
+                          <span className="text-slate-400">Selected Total:</span>
+                          <span className="text-amber-300 font-bold">
+                            {formatCurrency(selectedMappingTotal)}
+                          </span>
+                          {(() => {
+                            const enteredAmt = parseFloat(amount) || 0;
+                            if (enteredAmt <= 0) return null;
+                            const tolerance = getStoredSettlementTolerance();
+                            const diff = Math.abs(enteredAmt - selectedMappingTotal);
+                            return diff <= tolerance ? (
+                              <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 text-[10px] font-sans font-bold">
+                                Matched
+                              </span>
+                            ) : (
+                              <span className="px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-300 border border-rose-500/30 text-[10px] font-bold">
+                                Diff: {formatCurrency(diff)}
+                              </span>
+                            );
+                          })()}
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          {selectedMappingTotal > 0 && (parseFloat(amount) || 0) !== selectedMappingTotal && (
+                            <button
+                              type="button"
+                              onClick={() => setAmount(String(selectedMappingTotal))}
+                              className="px-2 py-0.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-300 text-[10px] font-semibold transition cursor-pointer"
+                            >
+                              Use {formatCurrency(selectedMappingTotal)}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setMappedTransactionIds([])}
+                            className="px-2 py-0.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-[10px] font-semibold transition cursor-pointer"
+                          >
+                            Clear
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap gap-1.5">
+                        {selectedMappingItems.map((item) => (
+                          <button
+                            key={item.id}
+                            type="button"
+                            onClick={() => toggleMappedTransactionId(item.id)}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-amber-500/15 hover:bg-rose-500/20 border border-amber-500/30 hover:border-rose-500/40 text-[10px] text-amber-200 hover:text-rose-200 transition cursor-pointer max-w-full"
+                            title="Click to remove"
+                          >
+                            <span className="truncate max-w-[140px] font-medium">{item.description}</span>
+                            <span className="font-mono font-bold">{formatCurrency(item.amount)}</span>
+                            <X size={10} className="shrink-0" />
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Search filter for unsettled options */}
+                  {unsettledTransactions.length > 4 && (
+                    <div className="relative">
+                      <Search size={12} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-500 pointer-events-none" />
+                      <input
+                        type="text"
+                        value={mappingSearch}
+                        onChange={(e) => setMappingSearch(e.target.value)}
+                        placeholder="Search unsettled entries by description, date, or amount..."
+                        className="w-full bg-[#121820] border border-slate-700/80 rounded-xl pl-7 pr-3 py-1.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-400"
+                      />
+                    </div>
+                  )}
+
+                  {/* Multi-select Checklist */}
+                  {unsettledTransactions.length === 0 ? (
+                    <div className="py-3 px-3 rounded-xl bg-[#121820] border border-slate-800 text-xs text-slate-500 text-center">
+                      No unsettled entries available to map for this account.
+                    </div>
+                  ) : filteredMappingOptions.length === 0 ? (
+                    <div className="py-3 px-3 rounded-xl bg-[#121820] border border-slate-800 text-xs text-slate-500 text-center">
+                      No entries match "{mappingSearch}"
+                    </div>
+                  ) : (
+                    <div className="max-h-48 overflow-y-auto space-y-1.5 pr-0.5 scrollbar-thin scrollbar-thumb-slate-700">
+                      {filteredMappingOptions.map((opt) => {
+                        const isChecked = mappedTransactionIds.includes(opt.id);
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => toggleMappedTransactionId(opt.id)}
+                            className={`w-full text-left p-2.5 rounded-xl border transition flex items-center justify-between gap-2.5 cursor-pointer ${
+                              isChecked
+                                ? 'bg-amber-500/12 border-amber-500/50 text-white'
+                                : 'bg-[#121820] hover:bg-slate-800/70 border-slate-800 text-slate-200'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <span
+                                className={`w-4 h-4 rounded flex items-center justify-center shrink-0 border transition ${
+                                  isChecked
+                                    ? 'bg-amber-500 border-amber-500 text-slate-950'
+                                    : 'border-slate-600 bg-[#0a0e14]'
+                                }`}
+                              >
+                                {isChecked && <Check size={11} strokeWidth={3} />}
+                              </span>
+                              <div className="min-w-0">
+                                <div className="text-xs font-semibold truncate flex items-center gap-1.5">
+                                  {type === 'TRANSFER' && opt.accountName && (
+                                    <span className="text-[10px] px-1.5 py-0.2 rounded bg-slate-800 text-slate-300 border border-slate-700 shrink-0">
+                                      {opt.accountName}
+                                    </span>
+                                  )}
+                                  <span className="truncate">{opt.description}</span>
+                                </div>
+                                <div className="text-[10px] text-slate-400 font-mono mt-0.5">
+                                  {formatDate(opt.date)}
+                                  {opt.category ? ` • ${opt.category}` : ''}
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="text-right shrink-0">
+                              <div className="text-xs font-bold font-mono tabular-nums text-white">
+                                {formatCurrency(opt.amount)}
+                              </div>
+                              {opt.totalSettled > 0 && opt.remainingDifference > 0 && (
+                                <div className="text-[10px] font-mono text-amber-300">
+                                  Rem: {formatCurrency(opt.remainingDifference)}
+                                </div>
+                              )}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
 
                   <p className="text-[10px] text-slate-400 leading-relaxed">
-                    {mappedTransactionId ? (
+                    {mappedTransactionIds.length > 0 ? (
                       <span className="text-amber-300 font-medium">
-                        This transaction will settle against the chosen entry. Differences within tolerance will be considered fully settled.
+                        This transaction will settle against the {mappedTransactionIds.length} selected {mappedTransactionIds.length === 1 ? 'entry' : 'entries'}. Differences within tolerance will be considered fully settled.
                       </span>
                     ) : (
                       <span>
-                        Select an earlier unsettled entry to settle against, or leave as "None" if this is a new independent record.
+                        Select one or more earlier unsettled entries to settle against, or leave unselected if this is an independent record.
                       </span>
                     )}
                   </p>

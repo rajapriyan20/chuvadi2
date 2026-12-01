@@ -152,10 +152,12 @@ export function parseFiniteNumber(val: unknown): number | null {
 function normalizeAccountRecord(raw: any): Account {
   const parsedOp = parseFiniteNumber(raw?.openingBalance);
   const parsedBal = parseFiniteNumber(raw?.balance);
+  const parsedRecoAmt = parseFiniteNumber(raw?.reconciledAmount);
   return {
     ...raw,
     balance: parsedBal !== null ? parsedBal : 0,
-    ...(parsedOp !== null ? { openingBalance: parsedOp } : {})
+    ...(parsedOp !== null ? { openingBalance: parsedOp } : {}),
+    reconciledAmount: parsedRecoAmt
   } as Account;
 }
 
@@ -1283,17 +1285,25 @@ export function createDocId(colName: string, user?: User | null): string {
 export async function saveTransactionAtomic(
   txnData: Omit<Transaction, 'id'> & { id?: string },
   existingTxn?: Transaction | null,
-  user?: User | null
+  user?: User | null,
+  options?: {
+    skipIfExists?: boolean;
+    onSkippedExisting?: (existing: Transaction) => void;
+  }
 ): Promise<string> {
   const uid = resolveUserUid(user);
   const cacheKey = getUserCacheKey('transactions', user);
   const accCacheKey = getUserCacheKey('accounts', user);
 
-  let resolvedExisting = existingTxn;
-  if (!resolvedExisting && txnData.id) {
-    const cachedTxns = getCached<Transaction[]>(cacheKey, []);
-    resolvedExisting = cachedTxns.find((t) => t.id === txnData.id) || null;
+  const localTxnsBefore = getCached<Transaction[]>(cacheKey, []);
+  const cachedMatch = txnData.id ? localTxnsBefore.find((t) => t.id === txnData.id) || null : null;
+
+  if (options?.skipIfExists && cachedMatch) {
+    options.onSkippedExisting?.(cachedMatch);
+    return cachedMatch.id;
   }
+
+  let resolvedExisting = existingTxn || cachedMatch;
 
   const txnId = txnData.id || (uid ? doc(collection(db, 'users', uid, 'transactions')).id : 'txn-' + Date.now());
   const sanitizedPayload: Transaction = stripUndefinedDeep({
@@ -1304,10 +1314,9 @@ export async function saveTransactionAtomic(
   });
 
   // Always update local cache immediately for responsive UI
-  const localTxns = getCached<Transaction[]>(cacheKey, []);
-  const updatedLocalTxns = localTxns.some((t) => t.id === txnId)
-    ? localTxns.map((t) => (t.id === txnId ? sanitizedPayload : t))
-    : [sanitizedPayload, ...localTxns];
+  const updatedLocalTxns = localTxnsBefore.some((t) => t.id === txnId)
+    ? localTxnsBefore.map((t) => (t.id === txnId ? sanitizedPayload : t))
+    : [sanitizedPayload, ...localTxnsBefore];
   setCached(cacheKey, updatedLocalTxns);
 
   if (!uid) {
@@ -1319,11 +1328,25 @@ export async function saveTransactionAtomic(
   recomputeAndNotifySyncStatus();
 
   try {
-    await runTransaction(db, async (t) => {
+    const txOutcome = await runTransaction(db, async (t) => {
+      // Read target transaction first to guarantee server-side idempotency across tabs/devices
+      const existingDocSnap = await t.get(txnRef);
+      let effectiveExisting = resolvedExisting;
+
+      if (existingDocSnap.exists()) {
+        const serverExisting = { ...(existingDocSnap.data() as Transaction), id: txnId };
+        if (options?.skipIfExists) {
+          return { skipped: true as const, existing: serverExisting };
+        }
+        if (!effectiveExisting) {
+          effectiveExisting = serverExisting;
+        }
+      }
+
       const accountIdsToFetch = new Set<string>();
-      if (resolvedExisting) {
-        if (resolvedExisting.fromAccountId) accountIdsToFetch.add(resolvedExisting.fromAccountId);
-        if (resolvedExisting.toAccountId) accountIdsToFetch.add(resolvedExisting.toAccountId);
+      if (effectiveExisting) {
+        if (effectiveExisting.fromAccountId) accountIdsToFetch.add(effectiveExisting.fromAccountId);
+        if (effectiveExisting.toAccountId) accountIdsToFetch.add(effectiveExisting.toAccountId);
       }
       if (sanitizedPayload.fromAccountId) accountIdsToFetch.add(sanitizedPayload.fromAccountId);
       if (sanitizedPayload.toAccountId) accountIdsToFetch.add(sanitizedPayload.toAccountId);
@@ -1337,21 +1360,21 @@ export async function saveTransactionAtomic(
         }
       }
 
-      if (resolvedExisting && !resolvedExisting.disabled) {
-        const oldAmt = Number(resolvedExisting.amount) || 0;
-        if (resolvedExisting.type === 'EXPENSE' && resolvedExisting.fromAccountId) {
-          const acc = accountDocs.get(resolvedExisting.fromAccountId);
+      if (effectiveExisting && !effectiveExisting.disabled) {
+        const oldAmt = Number(effectiveExisting.amount) || 0;
+        if (effectiveExisting.type === 'EXPENSE' && effectiveExisting.fromAccountId) {
+          const acc = accountDocs.get(effectiveExisting.fromAccountId);
           if (acc) acc.data.balance = (acc.data.balance || 0) + oldAmt;
-        } else if (resolvedExisting.type === 'INCOME' && resolvedExisting.toAccountId) {
-          const acc = accountDocs.get(resolvedExisting.toAccountId);
+        } else if (effectiveExisting.type === 'INCOME' && effectiveExisting.toAccountId) {
+          const acc = accountDocs.get(effectiveExisting.toAccountId);
           if (acc) acc.data.balance = (acc.data.balance || 0) - oldAmt;
-        } else if (resolvedExisting.type === 'TRANSFER') {
-          if (resolvedExisting.fromAccountId) {
-            const acc = accountDocs.get(resolvedExisting.fromAccountId);
+        } else if (effectiveExisting.type === 'TRANSFER') {
+          if (effectiveExisting.fromAccountId) {
+            const acc = accountDocs.get(effectiveExisting.fromAccountId);
             if (acc) acc.data.balance = (acc.data.balance || 0) + oldAmt;
           }
-          if (resolvedExisting.toAccountId) {
-            const acc = accountDocs.get(resolvedExisting.toAccountId);
+          if (effectiveExisting.toAccountId) {
+            const acc = accountDocs.get(effectiveExisting.toAccountId);
             if (acc) acc.data.balance = (acc.data.balance || 0) - oldAmt;
           }
         }
@@ -1396,7 +1419,20 @@ export async function saveTransactionAtomic(
       }
 
       t.set(txnRef, sanitizedPayload);
+      return { skipped: false as const };
     });
+
+    if (txOutcome?.skipped && txOutcome.existing) {
+      const currentLocal = getCached<Transaction[]>(cacheKey, []);
+      const syncedLocal = currentLocal.some((t) => t.id === txnId)
+        ? currentLocal.map((t) => (t.id === txnId ? txOutcome.existing : t))
+        : [txOutcome.existing, ...currentLocal];
+      setCached(cacheKey, syncedLocal);
+      clearPendingUpsert(uid, 'transactions', txnId);
+      addKnownCloudId(uid, 'transactions', txnId);
+      options?.onSkippedExisting?.(txOutcome.existing);
+      return txnId;
+    }
 
     clearPendingUpsert(uid, 'transactions', txnId);
     addKnownCloudId(uid, 'transactions', txnId);

@@ -168,7 +168,9 @@ export const AccountModal: React.FC<AccountModalProps> = ({
         accountNumber: accountNumber.trim() || undefined,
         color,
         icon,
-        enableMapping
+        enableMapping,
+        reconciledDate: initialData?.reconciledDate,
+        reconciledAmount: initialData?.reconciledAmount
       });
       onClose();
     } catch (err) {

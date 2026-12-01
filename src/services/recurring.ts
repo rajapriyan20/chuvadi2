@@ -207,6 +207,17 @@ export interface PostDueRecurringResult {
 }
 
 /**
+ * Builds a deterministic Firestore document ID for a recurring rule occurrence.
+ * Ensures concurrent tabs/devices or rapid re-checks converge on the exact same document
+ * instead of generating duplicate entries with random IDs.
+ */
+export function buildRecurringOccurrenceTxnId(ruleId: string, occurrenceDate: string): string {
+  const safeRuleId = String(ruleId || 'rule').replace(/[^a-zA-Z0-9_-]/g, '_');
+  const safeDate = String(occurrenceDate || '').replace(/[^0-9-]/g, '');
+  return `rec_${safeRuleId}_${safeDate}`;
+}
+
+/**
  * Automatic Recurring Transaction Handler.
  * Scans active recurring rules and automatically posts the static ledger entry
  * when the user opens the app on or after the expected date of the transaction.
@@ -216,7 +227,7 @@ export interface PostDueRecurringResult {
 export async function processDueRecurringTransactions(params: {
   recurringRules: RecurringTransaction[];
   existingTransactions: Transaction[];
-  onPostTransaction: (txn: Omit<Transaction, 'id'> & { id?: string }) => Promise<void>;
+  onPostTransaction: (txn: Omit<Transaction, 'id'> & { id?: string }) => Promise<boolean | void>;
   onUpdateRecurring: (recurring: RecurringTransaction) => Promise<void>;
   todayStr?: string;
 }): Promise<PostDueRecurringResult> {
@@ -230,6 +241,7 @@ export async function processDueRecurringTransactions(params: {
 
   const postedTransactions: Transaction[] = [];
   const updatedRecurringRules: RecurringTransaction[] = [];
+  const processedKeysThisRun = new Set<string>();
 
   for (const rule of recurringRules) {
     // Only process active rules with autoPost enabled (or defaulted to true)
@@ -242,7 +254,6 @@ export async function processDueRecurringTransactions(params: {
 
     let iterations = 0;
     const maxIterations = 24; // Safety limit (max 24 catch-up cycles per rule)
-    let postedForThisRule = 0;
     let lastPostedDate = rule.lastPostedDate || null;
 
     // While expected date is on or before today
@@ -252,14 +263,22 @@ export async function processDueRecurringTransactions(params: {
         break;
       }
 
+      const deterministicId = buildRecurringOccurrenceTxnId(rule.id, cursorDate);
+      const occurrenceKey = `${rule.id}__${cursorDate}`;
+
       // Idempotency: verify this specific occurrence was not already posted
-      const alreadyExists = existingTransactions.some(t => 
-        t.recurringTransactionId === rule.id && t.date === cursorDate
-      ) || postedTransactions.some(t => 
-        t.recurringTransactionId === rule.id && t.date === cursorDate
-      );
+      const alreadyExists =
+        processedKeysThisRun.has(occurrenceKey) ||
+        existingTransactions.some(
+          (t) => t.id === deterministicId || (t.recurringTransactionId === rule.id && t.date === cursorDate)
+        ) ||
+        postedTransactions.some(
+          (t) => t.id === deterministicId || (t.recurringTransactionId === rule.id && t.date === cursorDate)
+        );
 
       if (!alreadyExists) {
+        processedKeysThisRun.add(occurrenceKey);
+
         const timeStr = '09:00';
         let timestamp = Date.now();
         try {
@@ -269,7 +288,8 @@ export async function processDueRecurringTransactions(params: {
           }
         } catch {}
 
-        const newTxn: Omit<Transaction, 'id'> = {
+        const newTxn: Transaction = {
+          id: deterministicId,
           type: rule.type,
           amount: Number(rule.amount) || 0,
           description: rule.description,
@@ -289,9 +309,10 @@ export async function processDueRecurringTransactions(params: {
         };
 
         try {
-          await onPostTransaction(newTxn);
-          postedTransactions.push(newTxn as Transaction);
-          postedForThisRule++;
+          const postResult = await onPostTransaction(newTxn);
+          if (postResult !== false) {
+            postedTransactions.push(newTxn);
+          }
           lastPostedDate = cursorDate;
         } catch (err) {
           console.error(`Failed to post recurring transaction for ${rule.description} on ${cursorDate}:`, err);

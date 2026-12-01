@@ -107,7 +107,11 @@ import {
   type NotificationSettings,
   type AppNotification
 } from './services/notificationService';
-import { processDueRecurringTransactions, computeNextDueDate } from './services/recurring';
+import {
+  processDueRecurringTransactions,
+  computeNextDueDate,
+  buildRecurringOccurrenceTxnId
+} from './services/recurring';
 import { ChuvadiLogo } from './components/ChuvadiLogo';
 
 // Components & Tabs
@@ -304,6 +308,14 @@ export function App() {
 
   const tabVisibilityRef = React.useRef<TabVisibilityMap>(tabVisibility);
   tabVisibilityRef.current = tabVisibility;
+
+  const transactionsRef = React.useRef<Transaction[]>(transactions);
+  transactionsRef.current = transactions;
+
+  const recurringTransactionsRef = React.useRef<RecurringTransaction[]>(recurringTransactions);
+  recurringTransactionsRef.current = recurringTransactions;
+
+  const inFlightRecurringIdsRef = React.useRef<Set<string>>(new Set());
 
   const lastBackPressTimeRef = React.useRef<number>(0);
   const exitToastTimerRef = React.useRef<any>(null);
@@ -751,10 +763,22 @@ export function App() {
   }, [todos]);
 
   // Transaction Handlers (ATOMIC FIRESTORE TRANSACTIONS when logged in, local-state when Guest)
-  const handleSaveTransaction = async (txn: Omit<Transaction, 'id'> & { id?: string }) => {
+  const saveTransactionWithOutcome = async (
+    txn: Omit<Transaction, 'id'> & { id?: string },
+    options?: { skipIfExists?: boolean }
+  ): Promise<boolean> => {
     const id = txn.id || createDocId('transactions', user);
+    const existing = transactionsRef.current.find(t => t.id === id);
+
+    if (options?.skipIfExists && (existing || inFlightRecurringIdsRef.current.has(id))) {
+      return false;
+    }
+
+    if (options?.skipIfExists) {
+      inFlightRecurringIdsRef.current.add(id);
+    }
+
     const newAmt = Number(txn.amount) || 0;
-    const existing = transactions.find(t => t.id === id);
     const oldAmt = existing ? Number(existing.amount) || 0 : 0;
 
     const payload: Transaction = {
@@ -764,11 +788,14 @@ export function App() {
       amount: newAmt
     };
 
-    // Immediate optimistic update of transactions
-    setTransactions(prev => {
+    const applyOptimisticList = (prev: Transaction[]) => {
       const idx = prev.findIndex(t => t.id === id);
       return idx >= 0 ? prev.map(t => t.id === id ? payload : t) : [payload, ...prev];
-    });
+    };
+
+    // Immediate optimistic update of transactions (and synchronous ref update for back-to-back checks)
+    transactionsRef.current = applyOptimisticList(transactionsRef.current);
+    setTransactions(applyOptimisticList);
 
     // Immediate optimistic update of account balances (only if active)
     setAccounts(prev => prev.map(acc => {
@@ -809,12 +836,29 @@ export function App() {
     }
 
     if (guestMode && !user) {
-      return;
+      if (options?.skipIfExists) {
+        inFlightRecurringIdsRef.current.delete(id);
+      }
+      return true;
     }
 
+    let wasSkipped = false;
     try {
-      await saveTransactionAtomic(payload, existing, user);
-      if (txn.vehicleId && txn.odometer) {
+      await saveTransactionAtomic(payload, existing, user, {
+        skipIfExists: options?.skipIfExists,
+        onSkippedExisting: (serverExisting) => {
+          wasSkipped = true;
+          const replaceWithServer = (prev: Transaction[]) => {
+            const idx = prev.findIndex(t => t.id === id);
+            return idx >= 0
+              ? prev.map(t => t.id === id ? serverExisting : t)
+              : [serverExisting, ...prev];
+          };
+          transactionsRef.current = replaceWithServer(transactionsRef.current);
+          setTransactions(replaceWithServer);
+        }
+      });
+      if (!wasSkipped && txn.vehicleId && txn.odometer) {
         const veh = vehicles.find(v => v.id === txn.vehicleId);
         if (veh && txn.odometer > veh.currentOdometer) {
           await saveVehicle({ ...veh, currentOdometer: txn.odometer }, user);
@@ -822,11 +866,21 @@ export function App() {
       }
     } catch (err) {
       console.error('Error committing atomic transaction:', err);
+    } finally {
+      if (options?.skipIfExists) {
+        inFlightRecurringIdsRef.current.delete(id);
+      }
     }
+    return !wasSkipped;
+  };
+
+  const handleSaveTransaction = async (txn: Omit<Transaction, 'id'> & { id?: string }): Promise<void> => {
+    await saveTransactionWithOutcome(txn);
   };
 
   const handleDeleteTransaction = async (txn: Transaction) => {
     // Immediate optimistic update
+    transactionsRef.current = transactionsRef.current.filter(t => t.id !== txn.id);
     setTransactions(prev => prev.filter(t => t.id !== txn.id));
     const amt = Number(txn.amount) || 0;
     setAccounts(prev => prev.map(acc => {
@@ -917,10 +971,12 @@ export function App() {
       updatedAt: Date.now()
     };
 
-    setRecurringTransactions(prev => {
+    const applyRuleUpdate = (prev: RecurringTransaction[]) => {
       const idx = prev.findIndex(r => r.id === id);
       return idx >= 0 ? prev.map(r => r.id === id ? payload : r) : [payload, ...prev];
-    });
+    };
+    recurringTransactionsRef.current = applyRuleUpdate(recurringTransactionsRef.current);
+    setRecurringTransactions(applyRuleUpdate);
 
     if (guestMode && !user) return;
     try {
@@ -931,6 +987,7 @@ export function App() {
   };
 
   const handleDeleteRecurringRule = async (id: string) => {
+    recurringTransactionsRef.current = recurringTransactionsRef.current.filter(r => r.id !== id);
     setRecurringTransactions(prev => prev.filter(r => r.id !== id));
     if (guestMode && !user) return;
     try {
@@ -946,24 +1003,54 @@ export function App() {
 
   const handlePostRecurringNow = async (rule: RecurringTransaction) => {
     const today = getTodayLocalDateString();
-    const occurrenceDate = (rule.nextDueDate && rule.nextDueDate <= today) ? rule.nextDueDate : today;
+    const isPostingScheduledDue = Boolean(rule.nextDueDate && rule.nextDueDate <= today);
+    const occurrenceDate = isPostingScheduledDue ? rule.nextDueDate : today;
+    const deterministicId = isPostingScheduledDue
+      ? buildRecurringOccurrenceTxnId(rule.id, occurrenceDate)
+      : undefined;
 
-    await handleSaveTransaction({
-      type: rule.type,
-      amount: rule.amount,
-      description: rule.description,
-      category: rule.category || (rule.type === 'TRANSFER' ? 'Transfer' : 'General'),
-      fromAccountId: rule.fromAccountId,
-      toAccountId: rule.toAccountId,
-      date: occurrenceDate,
-      time: '09:00',
-      timestamp: Date.now(),
-      notes: rule.notes ? `${rule.notes} (Recurring: ${rule.frequency})` : `Recurring ${rule.frequency} entry`,
-      recurringTransactionId: rule.id,
-      isRecurringGenerated: true
-    });
+    if (isPostingScheduledDue) {
+      const alreadyPostedForDue = transactionsRef.current.some(
+        (t) => t.id === deterministicId || (t.recurringTransactionId === rule.id && t.date === occurrenceDate)
+      );
+      if (!alreadyPostedForDue) {
+        await saveTransactionWithOutcome(
+          {
+            id: deterministicId,
+            type: rule.type,
+            amount: rule.amount,
+            description: rule.description,
+            category: rule.category || (rule.type === 'TRANSFER' ? 'Transfer' : 'General'),
+            fromAccountId: rule.fromAccountId,
+            toAccountId: rule.toAccountId,
+            date: occurrenceDate,
+            time: '09:00',
+            timestamp: Date.now(),
+            notes: rule.notes ? `${rule.notes} (Recurring: ${rule.frequency})` : `Recurring ${rule.frequency} entry`,
+            recurringTransactionId: rule.id,
+            isRecurringGenerated: true
+          },
+          { skipIfExists: true }
+        );
+      }
+    } else {
+      await handleSaveTransaction({
+        type: rule.type,
+        amount: rule.amount,
+        description: rule.description,
+        category: rule.category || (rule.type === 'TRANSFER' ? 'Transfer' : 'General'),
+        fromAccountId: rule.fromAccountId,
+        toAccountId: rule.toAccountId,
+        date: occurrenceDate,
+        time: '09:00',
+        timestamp: Date.now(),
+        notes: rule.notes ? `${rule.notes} (Recurring: ${rule.frequency})` : `Recurring ${rule.frequency} entry`,
+        recurringTransactionId: rule.id,
+        isRecurringGenerated: true
+      });
+    }
 
-    const nextDate = computeNextDueDate(occurrenceDate, rule.frequency);
+    const nextDate = computeNextDueDate(occurrenceDate, rule.frequency, rule.interval || 1);
     await handleSaveRecurringRule({
       ...rule,
       nextDueDate: nextDate,
@@ -971,40 +1058,145 @@ export function App() {
     });
   };
 
+  // Ensure both transactions and recurring_transactions have hydrated (from Firestore server when online, or local cache when offline)
+  // before running automatic recurring posting, so stale/empty initial state never triggers duplicate entries.
+  const isRecurringSyncReady = useMemo(() => {
+    if (guestMode && !user) {
+      return recurringTransactions.length > 0;
+    }
+    if (!user) return false;
+
+    const txnStat = syncStatus.collections.transactions;
+    const recStat = syncStatus.collections.recurring_transactions;
+    if (!txnStat || !recStat) return false;
+
+    if (!isOnline || syncStatus.phase === 'offline') {
+      return (
+        txnStat.status !== 'idle' &&
+        txnStat.status !== 'syncing' &&
+        recStat.status !== 'idle' &&
+        recStat.status !== 'syncing'
+      );
+    }
+
+    return (
+      syncStatus.phase !== 'connecting' &&
+      syncStatus.phase !== 'syncing' &&
+      txnStat.status !== 'idle' &&
+      txnStat.status !== 'syncing' &&
+      recStat.status !== 'idle' &&
+      recStat.status !== 'syncing' &&
+      txnStat.lastSyncedAt !== null &&
+      recStat.lastSyncedAt !== null
+    );
+  }, [guestMode, user, isOnline, syncStatus, recurringTransactions.length]);
+
+  const isRecurringSyncReadyRef = React.useRef(isRecurringSyncReady);
+  isRecurringSyncReadyRef.current = isRecurringSyncReady;
+
   const isProcessingDueRef = React.useRef(false);
-  const handleCheckAndProcessDueRecurring = async () => {
+  const tabInstanceIdRef = React.useRef(
+    `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+  );
+
+  const handleCheckAndProcessDueRecurring = async (force: boolean = false) => {
     if (isProcessingDueRef.current) return;
-    if (!recurringTransactions || recurringTransactions.length === 0) return;
+    if (!force && !isRecurringSyncReadyRef.current) return;
+
+    const currentRules = recurringTransactionsRef.current;
+    const currentTxns = transactionsRef.current;
+    if (!currentRules || currentRules.length === 0) return;
+
+    const todayStr = getTodayLocalDateString();
+    const hasDueAutoRules = currentRules.some((rule) => {
+      if (!rule.isActive || rule.autoPost === false) return false;
+      const dueDate = rule.nextDueDate || rule.startDate;
+      if (!dueDate || dueDate > todayStr) return false;
+      if (rule.endDate && dueDate > rule.endDate) return false;
+      return true;
+    });
+    if (!hasDueAutoRules) return;
+
+    // Cross-tab lock on the same device so simultaneous tabs/PWA windows don't race at 9AM
+    const lockKey = `chuvadi_recurring_autopost_lock_${user?.uid || (guestMode ? 'guest' : 'anon')}`;
+    const lockTtlMs = 15000;
+    let acquiredCrossTabLock = false;
+    try {
+      const now = Date.now();
+      const rawLock = localStorage.getItem(lockKey);
+      if (rawLock) {
+        const parsedLock = JSON.parse(rawLock) as { owner?: string; expiresAt?: number };
+        if (
+          parsedLock &&
+          parsedLock.owner !== tabInstanceIdRef.current &&
+          typeof parsedLock.expiresAt === 'number' &&
+          parsedLock.expiresAt > now
+        ) {
+          if (!force) return;
+        }
+      }
+      localStorage.setItem(
+        lockKey,
+        JSON.stringify({ owner: tabInstanceIdRef.current, expiresAt: now + lockTtlMs })
+      );
+      acquiredCrossTabLock = true;
+    } catch {}
 
     isProcessingDueRef.current = true;
     try {
       await processDueRecurringTransactions({
-        recurringRules: recurringTransactions,
-        existingTransactions: transactions,
-        onPostTransaction: handleSaveTransaction,
+        recurringRules: currentRules,
+        existingTransactions: currentTxns,
+        onPostTransaction: (txn) => saveTransactionWithOutcome(txn, { skipIfExists: true }),
         onUpdateRecurring: handleSaveRecurringRule,
-        todayStr: getTodayLocalDateString()
+        todayStr
       });
     } catch (err) {
       console.error('Error auto-processing due recurring transactions:', err);
     } finally {
       isProcessingDueRef.current = false;
+      if (acquiredCrossTabLock) {
+        try {
+          const rawLock = localStorage.getItem(lockKey);
+          if (rawLock) {
+            const parsedLock = JSON.parse(rawLock) as { owner?: string };
+            if (parsedLock?.owner === tabInstanceIdRef.current) {
+              localStorage.removeItem(lockKey);
+            }
+          }
+        } catch {}
+      }
     }
   };
 
-  // Automated recurring posting engine: runs on app open and when user focuses back to the window
-  useEffect(() => {
-    if (!recurringTransactions || recurringTransactions.length === 0) return;
-    handleCheckAndProcessDueRecurring();
+  const handleCheckAndProcessDueRecurringRef = React.useRef(handleCheckAndProcessDueRecurring);
+  handleCheckAndProcessDueRecurringRef.current = handleCheckAndProcessDueRecurring;
 
-    const handleWindowFocus = () => {
-      handleCheckAndProcessDueRecurring();
+  // Automated recurring posting engine: runs once synced data is ready, when rules change,
+  // when returning to the app, and periodically for midnight date rollovers.
+  useEffect(() => {
+    if (!isRecurringSyncReady) return;
+    handleCheckAndProcessDueRecurringRef.current(false);
+  }, [isRecurringSyncReady, recurringTransactions]);
+
+  useEffect(() => {
+    const handleWindowFocusOrVisible = () => {
+      if (document.visibilityState === 'hidden') return;
+      handleCheckAndProcessDueRecurringRef.current(false);
     };
-    window.addEventListener('focus', handleWindowFocus);
+    window.addEventListener('focus', handleWindowFocusOrVisible);
+    document.addEventListener('visibilitychange', handleWindowFocusOrVisible);
+
+    const periodicDueCheck = window.setInterval(() => {
+      handleCheckAndProcessDueRecurringRef.current(false);
+    }, 5 * 60 * 1000);
+
     return () => {
-      window.removeEventListener('focus', handleWindowFocus);
+      window.removeEventListener('focus', handleWindowFocusOrVisible);
+      document.removeEventListener('visibilitychange', handleWindowFocusOrVisible);
+      window.clearInterval(periodicDueCheck);
     };
-  }, [recurringTransactions.length, transactions.length]);
+  }, []);
 
   // Convert an existing transaction into a recurring schedule prefill
   const handleConvertToRecurring = (txn: Transaction) => {
@@ -1704,7 +1896,7 @@ export function App() {
             onToggleRecurringActive={handleToggleRecurringActive}
             onDeleteRecurringRule={handleDeleteRecurringRule}
             onPostRecurringNow={handlePostRecurringNow}
-            onRunRecurringCheck={handleCheckAndProcessDueRecurring}
+            onRunRecurringCheck={() => handleCheckAndProcessDueRecurring(true)}
             isGuestMode={isCurrentGuest}
             user={user}
             activeSubTab={financeSubTab}
@@ -1836,7 +2028,7 @@ export function App() {
             onToggleRecurringActive={handleToggleRecurringActive}
             onDeleteRecurringRule={handleDeleteRecurringRule}
             onPostRecurringNow={handlePostRecurringNow}
-            onRunRecurringCheck={handleCheckAndProcessDueRecurring}
+            onRunRecurringCheck={() => handleCheckAndProcessDueRecurring(true)}
             isGuestMode={isCurrentGuest}
             user={user}
             activeSubTab="reports"
@@ -1924,6 +2116,7 @@ export function App() {
           setEditingTxn({ type: 'EXPENSE', fromAccountId: acc.id } as any);
           setIsTxnModalOpen(true);
         }}
+        onSaveAccount={handleSaveAccount}
       />
 
       {/* 4. Vehicle Create / Edit Modal */}

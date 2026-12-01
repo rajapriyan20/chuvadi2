@@ -16,6 +16,20 @@ export function formatCurrency(amount: number | undefined | null): string {
   return formatted.replace(/[\s\u2000-\u200B\u202F\u205F]/g, '\u00A0');
 }
 
+export function formatCurrencyExact(amount: number | undefined | null): string {
+  if (amount === undefined || amount === null || isNaN(amount)) {
+    return '₹0';
+  }
+  const hasDecimals = Math.abs(amount % 1) >= 0.005;
+  const formatted = new Intl.NumberFormat('en-IN', {
+    style: 'currency',
+    currency: 'INR',
+    minimumFractionDigits: hasDecimals ? 2 : 0,
+    maximumFractionDigits: hasDecimals ? 2 : 0
+  }).format(amount);
+  return formatted.replace(/[\s\u2000-\u200B\u202F\u205F]/g, '\u00A0');
+}
+
 export function formatDate(dateStr: string | number | undefined | null): string {
   if (!dateStr) return '';
   try {
@@ -46,6 +60,131 @@ export function formatDateToLocalYMD(date: Date = new Date()): string {
  */
 export function getTodayLocalDateString(): string {
   return formatDateToLocalYMD(new Date());
+}
+
+/**
+ * Returns today's date & time in local device timezone formatted as 'YYYY-MM-DDTHH:mm'.
+ */
+export function getTodayLocalDateTimeString(date: Date = new Date()): string {
+  const ymd = formatDateToLocalYMD(date);
+  const hours = String(date.getHours()).padStart(2, '0');
+  const minutes = String(date.getMinutes()).padStart(2, '0');
+  return `${ymd}T${hours}:${minutes}`;
+}
+
+/**
+ * Splits a reconciliation date/datetime string ('YYYY-MM-DD' or 'YYYY-MM-DDTHH:mm') into parts.
+ */
+export function parseRecoDateTimeParts(recoStr?: string | null): {
+  date: string;
+  time: string;
+  hasTime: boolean;
+} {
+  if (!recoStr || typeof recoStr !== 'string') {
+    return { date: '', time: '', hasTime: false };
+  }
+  const trimmed = recoStr.trim();
+  if (!trimmed) {
+    return { date: '', time: '', hasTime: false };
+  }
+  if (trimmed.includes('T')) {
+    const [datePart, timePart = ''] = trimmed.split('T');
+    const cleanTime = timePart.slice(0, 5);
+    const isValidTime = /^\d{2}:\d{2}$/.test(cleanTime);
+    return {
+      date: datePart || '',
+      time: isValidTime ? cleanTime : '',
+      hasTime: isValidTime
+    };
+  }
+  return { date: trimmed, time: '', hasTime: false };
+}
+
+/**
+ * Formats a reconciliation date/datetime string in 12-hour AM/PM format (e.g., '1 Dec 2026, 4:07 PM').
+ */
+export function formatRecoDateTime12h(recoStr?: string | null): string {
+  const { date, time, hasTime } = parseRecoDateTimeParts(recoStr);
+  if (!date) return '';
+  const [y, m, d] = date.split('-').map(Number);
+  if (!y || !m || !d) return formatDate(recoStr);
+
+  if (!hasTime) {
+    return formatDate(date);
+  }
+
+  const [hh, mm] = time.split(':').map(Number);
+  const dt = new Date(y, m - 1, d, hh || 0, mm || 0);
+  if (isNaN(dt.getTime())) return formatDate(recoStr);
+
+  const dateLabel = dt.toLocaleDateString('en-IN', {
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric'
+  });
+  const timeLabel = dt
+    .toLocaleTimeString('en-IN', {
+      hour: 'numeric',
+      minute: '2-digit',
+      hour12: true
+    })
+    .replace(/\b(am|pm)\b/gi, (match) => match.toUpperCase());
+
+  return `${dateLabel}, ${timeLabel}`;
+}
+
+/**
+ * Computes an account's ledger balance as of a given reconciliation date/datetime.
+ */
+export function getLedgerBalanceAsOf(
+  account: import('../types').Account,
+  transactions: import('../types').Transaction[],
+  recoDateStr?: string | null
+): number {
+  const parsedOp = Number(account.openingBalance);
+  const openingBalance =
+    account.openingBalance !== undefined &&
+    account.openingBalance !== null &&
+    String(account.openingBalance).trim() !== '' &&
+    Number.isFinite(parsedOp)
+      ? parsedOp
+      : Number.isFinite(Number(account.balance))
+      ? Number(account.balance)
+      : 0;
+
+  const { date: recoDate, time: recoTime, hasTime } = parseRecoDateTimeParts(recoDateStr);
+  const cutoffTime = hasTime ? recoTime : '23:59';
+
+  let balance = openingBalance;
+  for (const t of transactions) {
+    if (t.disabled) continue;
+    if (t.fromAccountId !== account.id && t.toAccountId !== account.id) continue;
+
+    if (recoDate) {
+      const txnDate = t.date || '';
+      if (txnDate > recoDate) continue;
+      if (txnDate === recoDate) {
+        const txnTime = t.time && /^\d{2}:\d{2}/.test(t.time) ? t.time.slice(0, 5) : '00:00';
+        if (txnTime > cutoffTime) continue;
+      }
+    }
+
+    const isCredit =
+      (t.type === 'INCOME' && t.toAccountId === account.id) ||
+      (t.type === 'TRANSFER' && t.toAccountId === account.id);
+    const isDebit =
+      (t.type === 'EXPENSE' && t.fromAccountId === account.id) ||
+      (t.type === 'TRANSFER' && t.fromAccountId === account.id);
+    const amt = Number(t.amount) || 0;
+
+    if (isCredit) {
+      balance += amt;
+    } else if (isDebit) {
+      balance -= amt;
+    }
+  }
+
+  return balance;
 }
 
 export function formatDateTime(timestamp: string | number | undefined | null): string {

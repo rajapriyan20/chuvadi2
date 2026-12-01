@@ -23,6 +23,7 @@ export interface Account {
   icon?: string;
   institution?: string;
   reconciledDate?: string;
+  reconciledAmount?: number | null;
   categoryId?: string;
   enableMapping?: boolean;
   openingBalanceUpdatedAt?: number;
@@ -43,6 +44,7 @@ export interface Transaction {
   fromAccountId?: string | null;
   toAccountId?: string | null;
   mappedTransactionId?: string | null;
+  mappedTransactionIds?: string[] | null;
   vehicleId?: string | null;
   isFuel?: boolean;
   fuelLiters?: number | null;
